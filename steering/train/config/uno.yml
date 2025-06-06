@@ -1,7 +1,7 @@
 ---
 
 name: uno_1
-odir: training
+odir: files
 
 device: cpu
 
@@ -9,19 +9,19 @@ device: cpu
 
 dataset:
   train:
-    name: train128
-    odir: /scratch/users/rfuchs/packages/tile-nifty/tests/data/files
+    name: train_128
+    odir: ../data/files
     dtype: float32
-    size: 100
+    size: 10
   valid:
     _128:
-      name: valid128
-      odir: /scratch/users/rfuchs/packages/tile-nifty/tests/data/files
+      name: valid_128
+      odir: ../data/files
       dtype: float32
       size: 10
     # _256:
-    #   name: valid256
-    #   odir: /scratch/users/rfuchs/packages/tile-nifty/tests/data/files
+    #   name: valid_256
+    #   odir: /scratch/users/rfuchs/packages/aim-resolve/tests/data/files
     #   dtype: float32
     #   size: 100
   transform:
@@ -34,13 +34,13 @@ dataset:
 
 dataloader:
   train:
-    batch_size: 32
+    batch_size: 4
     shuffle: true
     num_workers: 0
     pin_memory: true
-  test:
-    128:
-      batch_size: 32
+  valid:
+    _128:
+      batch_size: 4
       num_workers: 0
       shuffle: false
       pin_memory: true
@@ -59,32 +59,31 @@ model:
   n_layers: 1
   domain_padding: 0.2
 
-# optimizer:
-#   name: AdamW
-#   lr: 8.e-3
-#   weight_decay: 1.e-4
+optimizer:
+  lr: 8.e-3
+  weight_decay: 1.e-4
 
-# scheduler:
-#   name: CosineAnnealingLR
+scheduler:
+  T_max: 30
 
 # loss:
 #   train:
-#     name: BCEwithLogitsLoss
+#     name: BCELoss
 #   test:
-#     name: BCEwithLogitsLoss
+#     name: BCELoss
 
 trainer:
-  n_epochs: 100
+  n_epochs: 1
   wandb_log: False
-  eval_interval: 5
+  eval_interval: 1
   use_distributed: False
   verbose: True
 
 ---
 
-# plot:
-#   n_copies: 10
-#   space: True
-#   label: True
-#   cmap: inferno
-#   norm: [log, linear, linear]
+plot:
+  odir: plots
+  n_copies: 5
+  plot_space: True
+  plot_label: True
+  cmap: inferno
