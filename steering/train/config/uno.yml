@@ -1,83 +1,79 @@
 ---
 
-name: uno_1
+name: uno5
 odir: files
+resume: false
 
-device: cpu
+wandb: true
 
 ---
 
 dataset:
   train:
-    name: train_128
+    name: train_128_10k
     odir: ../data/files
     dtype: float32
-    size: 10
   valid:
     _128:
-      name: valid_128
+      name: valid_128_1k
       odir: ../data/files
       dtype: float32
-      size: 10
-    # _256:
-    #   name: valid_256
-    #   odir: /scratch/users/rfuchs/packages/aim-resolve/tests/data/files
-    #   dtype: float32
-    #   size: 100
+    _256:
+      name: valid_256_1k
+      odir: ../data/files
+      dtype: float32
   transform:
     log: true
     normalize: true
     standardize: false
     rotate: true
     flip: true
-  coordinates: true
+  coordinates: false
 
 dataloader:
   train:
-    batch_size: 4
+    batch_size: 32
     shuffle: true
     num_workers: 0
     pin_memory: true
   valid:
-    _128:
-      batch_size: 4
-      num_workers: 0
-      shuffle: false
-      pin_memory: true
+    batch_size: 32
+    num_workers: 0
+    shuffle: false
+    pin_memory: true
+
+---
 
 model:
-  in_channels: 3
-  out_channels: 2
-  hidden_channels: 64
-  projection_channels: 64
-  positional_embedding: null
-  uno_out_channels: [32] #,64,64,64,32],
-  uno_n_modes: [[16,16]] #,[8,8],[8,8],[8,8],[16,16]],
-  uno_scalings: [[1.0,1.0]] #,[0.5,0.5],[1,1],[2,2],[1,1]],
-  horizontal_skips_map: null
-  channel_mlp_skip: linear
-  n_layers: 1
-  domain_padding: 0.2
+  name: uno
+  parameters:
+    in_channels: 1
+    out_channels: 2
+    hidden_channels: 64
+    projection_channels: 64
+    positional_embedding: grid
+    uno_out_channels: [32,64,64,64,32]
+    uno_n_modes: [[16,16],[8,8],[8,8],[8,8],[16,16]]
+    uno_scalings: [[1.0,1.0],[0.5,0.5],[1,1],[2,2],[1,1]]
+    horizontal_skips_map: null
+    channel_mlp_skip: linear
+    n_layers: 5
+    domain_padding: 0.2
 
-optimizer:
-  lr: 8.e-3
-  weight_decay: 1.e-4
+---
 
-scheduler:
-  T_max: 30
-
-# loss:
-#   train:
-#     name: BCELoss
-#   test:
-#     name: BCELoss
-
-trainer:
-  n_epochs: 1
-  wandb_log: False
-  eval_interval: 1
-  use_distributed: False
-  verbose: True
+train:
+  optimizer:
+    lr: 1.e-4
+    weight_decay: 1.e-4
+  scheduler:
+    T_max: 30
+  trainer:
+    n_epochs: 100
+    wandb_log: True
+    eval_interval: 5
+    use_distributed: False
+    verbose: True
 
 ---
 
