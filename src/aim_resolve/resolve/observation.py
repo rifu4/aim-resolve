@@ -139,11 +139,13 @@ class Observation:
         df_antpos = pd.concat(dfs, axis=1)
         idx = pd.MultiIndex.from_product([pol, freq], names=["pol", "freq"])
         vis = np.transpose(dct["vis"], (1, 0, 2)).reshape((dct["vis"].shape[1], -1))
-        df_vis = pd.DataFrame(vis, columns=idx)
+        # copy=False: the DataFrames take over the loaded arrays (pandas copies them by default; 24 GiB for the
+        # 961-1503 MHz data)
+        df_vis = pd.DataFrame(vis, columns=idx, copy=False)
         weight = np.transpose(dct["weight"], (1, 0, 2)).reshape(
             (dct["weight"].shape[1], -1)
         )
-        df_weight = pd.DataFrame(weight, columns=idx)
+        df_weight = pd.DataFrame(weight, columns=idx, copy=False)
         name = (
             str(dct["auxtable_FIELD_0006"][0]) if "auxtable_FIELD_0006" in dct else None
         )
@@ -257,9 +259,11 @@ class Observation:
 
     @property
     def precision(self):
-        if self.vis.dtype == np.complex64:
+        dts = set(self._vis.dtypes)  # from the column dtypes: no array conversion (to_numpy may copy)
+        dt = dts.pop() if len(dts) == 1 else None
+        if dt == np.complex64:
             return "single"
-        elif self.vis.dtype == np.complex128:
+        elif dt == np.complex128:
             return "double"
         else:
             raise ValueError("unknown precision")
@@ -290,6 +294,8 @@ class Observation:
         return np.array(dirty.val)
 
     def to_double_precision(self):
+        if self.precision == "double":
+            return self
         return Observation(
             self._pol,
             self._frq,
@@ -300,6 +306,8 @@ class Observation:
         )
 
     def to_single_precision(self):
+        if self.precision == "single":
+            return self
         return Observation(
             self._pol,
             self._frq,

@@ -130,7 +130,10 @@ class OptimizeKLConfig:
             # minimisation / sampling instead of the default vectorisation (jax.vmap), e.g.
             # kl_map: "smap" (one after another via jax.lax.scan, less GPU memory; the KL
             # value and gradient are jit-compiled, so not "lmap", a Python loop)
-            static=["odir", "position_or_samples", "key", "resume", "kl_map", "residual_map"],
+            # `linear_minimizer_jit` / `nonlinear_minimizer_jit` (optional): jit the whole sampling step (SL / SN)
+            # once instead of compiling its CG loop anew for every sample
+            static=["odir", "position_or_samples", "key", "resume", "kl_map", "residual_map",
+                    "linear_minimizer_jit", "nonlinear_minimizer_jit", "reuse_compiled", "block_reduced"],
             needed_dyn=[
                 "likelihood",
                 "n_samples",
@@ -169,6 +172,9 @@ class OptimizeKLConfig:
         if self.mode == "fast":
             self.opt_params["n_iter"] = ["n_major_iterations"]
             self.opt_params["needed_dyn"] += ["n_minor_iterations"]
+            # component mode (n_minor_iterations as a dict, see `parse_component_blocks`): per minor iteration the
+            # components and parameters that are free; everything else is held fixed in that minor
+            self.opt_params["option_dyn"] += ["block_components", "block_parameters"]
 
         return
 
@@ -177,6 +183,15 @@ class OptimizeKLConfig:
         dct = self.sections
 
         for opt_key in filter(lambda x: x[:4] == "opt.", dct.keys()):
+            if "minor_iterations" in dct[opt_key]:  # alias of n_minor_iterations
+                dct[opt_key]["n_minor_iterations"] = dct[opt_key].pop("minor_iterations")
+            if self.mode == "fast" and isinstance(dct[opt_key].get("n_minor_iterations"), dict):
+                comps, params = parse_component_blocks(
+                    dct[opt_key]["n_minor_iterations"], dct[opt_key]["n_major_iterations"], opt_key
+                )
+                dct[opt_key]["n_minor_iterations"] = [len(c) for c in comps]
+                dct[opt_key]["block_components"] = comps
+                dct[opt_key]["block_parameters"] = params
             for key in self.opt_params["n_iter"] + self.opt_params["needed_dyn"]:
                 if key not in dct[opt_key]:
                     raise KeyError(f"key `{key}` is missing in opt section `{opt_key}`")
@@ -337,6 +352,8 @@ class OptimizeKLConfig:
             if key in sdyn:
                 yield key, sdyn[key]
         for key in self.opt_params["needed_dyn"] + self.opt_params["option_dyn"]:
+            if key in ("block_components", "block_parameters") and not _has_block(sdyn.get("block_components")):
+                continue  # component mode not used in any minor
             if key in sdyn:
                 yield key, self.make_callable(sdyn[key], key)
 
@@ -485,8 +502,87 @@ def get_reps(sec_dct, total_it, minor_it=None):
                     vi = val[i]
                     if not isinstance(vi, list) or vi == []:
                         vi = [vi]
+                    if len(vi) > 1 and len(vi) != mi and key not in ["constants", "point_estimates"]:
+                        raise ValueError(
+                            f"`{key}`: {len(vi)} per-minor values for major {i}, but it has {mi} minor iterations"
+                        )
                     val[i] = extend_reps(vi, mi)
 
             sec_dct[key] = val
 
     return sec_dct
+
+
+BLOCK_PARAMETERS = ("i0", "alpha", "beta", "dev")
+
+
+def _has_block(val):
+    """Whether a (nested) block_components value defines a component block in any minor (not only joint / None)."""
+    if isinstance(val, list):
+        return any(_has_block(v) for v in val)
+    return isinstance(val, tuple) and val != ("joint",)
+
+
+def parse_component_blocks(spec, n_major, sec="opt"):
+    """Parse the component mode of ``n_minor_iterations`` (a dict) for ``n_major`` major iterations.
+
+    ``components``: per major a list with one entry per minor iteration, each a component prefix (``o1``), a group of
+    components fitted together (``[p0, t0, t1]``) or ``joint`` (all latents free: all components, background, noise
+    model); the number of minors of a major is the length of its list. A list of entries without the per-major level
+    (``[o0, o1, joint]``) applies to every major, as does a per-major list shorter than ``n_major`` (last repeated).
+    ``parameters``: per major the latent names (second word of the latent key: ``i0``, ``alpha``, ``beta``, ``dev``)
+    free in the component blocks of that major; ``[]`` or missing: all latents of the block components. A plain list
+    of names applies to every major. Never applies to ``joint``.
+
+    Returns per major the list of minor entries as tuples (``("o1",)``, ``("p0", "t0", "t1")``, ``("joint",)``) and
+    per major the list (one per minor) of parameter tuples; tuples, so that `get_it` does not flatten them.
+    """
+    from .util import eval_string
+
+    unknown = set(spec) - {"components", "parameters"}
+    if unknown:
+        raise KeyError(f"{sec}: unknown keys {sorted(unknown)} in n_minor_iterations (components, parameters)")
+    if "components" not in spec:
+        raise KeyError(f"{sec}: n_minor_iterations as a dict needs `components`")
+
+    def _eval(v):
+        return eval_string(v) if isinstance(v, str) else v
+
+    def _per_major(val, is_flat):
+        val = _eval(val)
+        if not isinstance(val, list):
+            raise TypeError(f"{sec}: expected a list, got {val!r}")
+        val = [val] if is_flat(val) else val
+        if len(val) > n_major:
+            raise ValueError(f"{sec}: {len(val)} per-major entries for {n_major} major iterations")
+        return val + (n_major - len(val)) * [val[-1]]
+
+    comps = _per_major(spec["components"], lambda v: v == [] or any(isinstance(e, str) for e in v))
+    out_c = []
+    for i, major in enumerate(comps):
+        if not isinstance(major, list) or not major:
+            raise ValueError(f"{sec}: components of major {i} must be a non-empty list, got {major!r}")
+        entries = []
+        for e in major:
+            e = (e,) if isinstance(e, str) else tuple(e)
+            if not e or not all(isinstance(c, str) for c in e):
+                raise ValueError(f"{sec}: invalid component entry {e!r} in major {i}")
+            if "joint" in e and len(e) > 1:
+                raise ValueError(f"{sec}: `joint` cannot be grouped with components ({e!r}, major {i})")
+            entries.append(e)
+        if len(entries) > 1 and entries[-1] != ("joint",):
+            print(f"WARNING {sec}: major {i} does not end with `joint`: background and noise model are not fitted "
+                  "in it and its samples are not a joint posterior", flush=True)
+        out_c.append(entries)
+
+    params = _per_major(spec.get("parameters", []), lambda v: v == [] or all(isinstance(e, str) for e in v))
+    out_p = []
+    for i, (major, entries) in enumerate(zip(params, out_c, strict=True)):
+        if not isinstance(major, list) or not all(isinstance(p, str) for p in major):
+            raise ValueError(f"{sec}: parameters of major {i} must be a list of names, got {major!r}")
+        bad = set(major) - set(BLOCK_PARAMETERS)
+        if bad:
+            raise ValueError(f"{sec}: unknown parameters {sorted(bad)} (allowed: {BLOCK_PARAMETERS})")
+        out_p.append([tuple(major)] * len(entries))
+    return out_c, out_p
+

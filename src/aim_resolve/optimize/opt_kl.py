@@ -138,6 +138,7 @@ def optimize_kl(
     sample_mode: SMPL_MODE_GENERIC_TYP = "nonlinear_resample",
     resume: str | bool = False,
     callback: Callable[[MySamples, OptimizeVIState], None] | None = None,
+    stop: Callable[[MySamples, OptimizeVIState], bool] | None = None,
     odir: str | None = None,
     devices: list | None = None,
 ) -> tuple[MySamples, OptimizeVIState]:
@@ -193,6 +194,9 @@ def optimize_kl(
         Path or flag to resume a previous run. Default is False.
     callback : callable or None, optional
         Called after every minor iteration with ``(samples, state, mj)``.
+    stop : callable or None, optional
+        Early stopping: called after every iteration with ``(samples, state)``; the optimisation
+        ends when it returns True. Default is None (all ``n_total_iterations``).
     odir : str or None, optional
         Output directory for checkpoints and logs.
     devices : list or None, optional
@@ -320,5 +324,8 @@ def optimize_kl(
                 f.write("\n" + msg)
         if callback is not None:
             callback(MySamples.from_samples(samples), opt_vi_st)
+        if stop is not None and stop(MySamples.from_samples(samples), opt_vi_st):
+            logger.info(f"{nm}: early stop after iteration {opt_vi_st.nit:04d}")
+            break
 
     return MySamples.from_samples(samples), opt_vi_st

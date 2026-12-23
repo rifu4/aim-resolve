@@ -8,7 +8,7 @@ import numpy as np
 from nifty8 import makeOp
 
 from .fast_resolve.beam import BeamedSky, build_primary_beam
-from .fast_resolve.convolve import NInvConvolve, PSFConvolve
+from .fast_resolve.convolve import NInvConvolve, PSFConvolve, set_conv_precision
 from .fast_resolve.response import ChannelResidual, PaddedRNR, build_exact_responses
 from .model.noise import NoiseModel
 from .resolve.model import ComponentResponse
@@ -159,7 +159,9 @@ def fast_likelihood(
     pb_correction=False,
     freq_bounds=None,
     psf_from_n_inv=False,
+    conv_dtype="float64",
     channel_residual=False,
+    nthreads=24,
 ):
     """Build a fast-resolve likelihood dictionary for radio data.
 
@@ -204,11 +206,19 @@ def fast_likelihood(
         kernel, residual data and noise model on the 2x padded grid (no
         wrap-around within the field; the kernel from the padded RNR).
         Default is ``False``.
-    channel_residual : bool, optional
+    channel_residual : bool or dict, optional
         Compute the residual of a major iteration with the sky and the primary
         beam per data channel (``ChannelResidual``) instead of per model bin.
-        Needs several model frequencies.
+        Needs several model frequencies. A dict gives its options (``chunk``:
+        channels per adjoint gridder call).
         Default is ``False``.
+    conv_dtype : {'float64', 'float32'}, optional
+        Precision of the FFT convolutions of the fast response (kernels and
+        FFTs; see ``set_conv_precision``: float32 biases faint emission, keep
+        float64). Default is ``'float64'``.
+    nthreads : int, optional
+        CPU threads of the wgridder: the exact responses (kernel builds) and the
+        per-channel residual. Default is 24 (the account's CPU quota; parallel runs share it).
 
     Returns
     -------
@@ -227,7 +237,7 @@ def fast_likelihood(
 
     print("sky model shape:", sky.target.shape)
 
-    R, R_l, RNR, RNR_l = build_exact_responses(obs, sky.grid, sky.freq, freq_bounds)
+    R, R_l, RNR, RNR_l = build_exact_responses(obs, sky.grid, sky.freq, freq_bounds, nthreads=nthreads)
 
     N_inv = makeOp(obs.weight)
     padded = psf_from_n_inv == "padded"
@@ -263,6 +273,8 @@ def fast_likelihood(
         padded=padded,
     )
 
+    set_conv_precision(sky_response, conv_dtype)
+
     lh_dct = dict(
         data=jnp.array(data),
         sky_model=sky,
@@ -275,7 +287,10 @@ def fast_likelihood(
     if channel_residual:
         if sky.freq.size < 2:
             raise ValueError("channel_residual needs several model frequencies.")
-        lh_dct["channel_residual"] = ChannelResidual(obs, sky.grid, sky.freq, R_l if padded else R, freq_bounds)
+        cr_opts = dict(channel_residual) if isinstance(channel_residual, dict) else {}
+        lh_dct["channel_residual"] = ChannelResidual(
+            obs, sky.grid, sky.freq, R_l if padded else R, freq_bounds, nthreads=nthreads, **cr_opts
+        )
     return lh_dct
 
 

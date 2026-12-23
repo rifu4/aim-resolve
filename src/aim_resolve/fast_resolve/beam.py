@@ -152,6 +152,9 @@ class BeamedSky(Model):
         Primary beam of the sky model's target shape.
     """
 
+    # sub-models as pytree children (static=False): their arrays (kernels, beam, masks) are arguments of the
+    # jitted functions, not compile-time constants
+    sky: Any = dataclasses.field(metadata=dict(static=False))
     beam: Any = dataclasses.field(metadata=dict(static=False))
 
     def __init__(self, sky, beam):

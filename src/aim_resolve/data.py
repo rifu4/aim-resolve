@@ -1,5 +1,7 @@
 """Data loading utilities for image and radio observations."""
 
+import numpy as np
+
 from .img_data.data import ImageData, ImageDataGenerator
 from .resolve.observation import Observation
 
@@ -116,8 +118,11 @@ def radio_data(
     """
     obs = Observation.load(fname)
 
+    # select channels and rows before the conversion to double precision (one conversion, of the selected data
+    # only); the polarization average in double precision as before
+    if not np.all(obs.pol == "I"):
+        obs = obs.to_double_precision()
     obs = obs.average_stokesi()
-    obs = obs.to_double_precision()
 
     if freq:
         if not isinstance(freq, list):

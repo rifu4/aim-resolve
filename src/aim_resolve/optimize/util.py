@@ -13,7 +13,7 @@ def clean_dict(dct):
         """Check if a key is referenced in any value of the dictionary."""
         if "opt" in key and "base" not in key:
             return True
-        if key.startswith("reuse."):  # bookkeeping of the model step (kept components), never referenced
+        if key.startswith(("reuse.", "residual_only.")):  # bookkeeping of the model step, never referenced
             return True
         for _k, v in dct.items():
             if isinstance(v, dict):
@@ -291,7 +291,8 @@ def eval_list(expr):
     if isinstance(expr, list):
         return [eval_list(el) for el in expr]
     elif isinstance(expr, str):
-        return eval_string(expr)
+        # an empty string is a value (e.g. sample_mode "" = MAP, no samples), not an expression
+        return eval_string(expr) if expr.strip() else expr
     return expr
 
 

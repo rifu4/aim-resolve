@@ -33,6 +33,9 @@ class PSFConvolve(Model):
         Pre-computed PSF kernel array.
     """
 
+    # sub-models as pytree children (static=False): their arrays (kernels, beam, masks) are arguments of the
+    # jitted functions, not compile-time constants
+    sky: Any = dataclasses.field(metadata=dict(static=False))
     fft_kernel: Any = dataclasses.field(metadata=dict(static=False))
 
     def __init__(self, sky, psf_kernel):
@@ -124,6 +127,9 @@ class PSFSplitConvolve(Model):
         Down-sampling factor for the low-resolution part.
     """
 
+    # sub-models as pytree children (static=False): their arrays (kernels, beam, masks) are arguments of the
+    # jitted functions, not compile-time constants
+    sky: Any = dataclasses.field(metadata=dict(static=False))
     kernel_high: Any = dataclasses.field(metadata=dict(static=False))
     kernel_low: Any = dataclasses.field(metadata=dict(static=False))
 
@@ -194,6 +200,9 @@ class KernelConvolve(Model):
         Kernel on the 2x padded grid. Default is ``False``.
     """
 
+    # sub-models as pytree children (static=False): their arrays (kernels, beam, masks) are arguments of the
+    # jitted functions, not compile-time constants
+    sky: Any = dataclasses.field(metadata=dict(static=False))
     fft_kernel: Any = dataclasses.field(metadata=dict(static=False))
 
     def __init__(self, sky, n_inv_kernel, padded=False):
@@ -227,6 +236,10 @@ class NInvConvolve(Model):
         Learnable noise scaling model.
     """
 
+    # sub-models as pytree children (static=False): their arrays (kernels, beam, masks) are arguments of the
+    # jitted functions, not compile-time constants
+    psf_conv: Any = dataclasses.field(metadata=dict(static=False))
+    noise_model: Any = dataclasses.field(metadata=dict(static=False))
     fft_kernel: Any = dataclasses.field(metadata=dict(static=False))
 
     def __init__(self, psf_conv, n_inv_kernel, noise_model):
@@ -242,7 +255,7 @@ class NInvConvolve(Model):
 
     def __call__(self, x, old_rec=0, res_data=0):
         res = self.psf_conv(x, old_rec) - res_data
-        ker = self.fft_kernel * self.noise_model(x)
+        ker = self.fft_kernel * jnp.asarray(self.noise_model(x), dtype=jnp.real(self.fft_kernel).dtype)
         res = fft_convolve(res, ker)
         return res
 
@@ -325,10 +338,14 @@ def fft_convolve(x, kernel):
     jnp.ndarray
         Convolved array of the same shape as *x*.
     """
+    # kernel in single precision (``set_conv_precision``): the FFTs in float32, the result in the input's precision
+    out_dtype = x.dtype
+    if kernel.dtype in (jnp.complex64, jnp.float32):
+        x = x.astype(jnp.float32)
     if x.ndim == 2 and kernel.ndim == 2:
-        return fft_convolve_2d(x, kernel)
+        return fft_convolve_2d(x, kernel).astype(out_dtype)
     elif x.ndim == 3 and kernel.ndim == 3 and x.shape[0] == kernel.shape[0]:
-        return vmap(fft_convolve_2d, in_axes=(0, 0))(x, kernel)
+        return vmap(fft_convolve_2d, in_axes=(0, 0))(x, kernel).astype(out_dtype)
     else:
         raise ValueError(
             "Input and kernel must be either 2-D or 3-D with matching leading dimension."
@@ -517,3 +534,36 @@ def build_downsampler(in_shape, factor, order=0):
         spatial_shape, in_grid.cen, in_grid.factor, out_grid.coords
     )
     return lambda x: map_coordinates_nd(x, coords, order)
+
+
+def set_conv_precision(model, dtype="float64"):
+    """Store the FFT kernels of a fast-resolve response model in single or double precision.
+
+    With ``dtype`` ``'float32'`` the FFT convolutions of ``fft_convolve`` run in single precision (about 2.5x faster
+    on the GPU for the 3072 px, 8-frequency kernels, half the kernel memory; relative error of a convolution ~1e-6),
+    everything else (sky model, residuals, energies, CG) stays in double precision. Works in place on
+    ``NInvConvolve`` and the PSF / kernel convolutions below it; returns the model.
+
+    Not suitable for the MF reconstructions so far: in the 2 deg synthetic test (Nov 2026) float32 was ~25 % faster
+    per major, but the convolution error (~1e-6 of the largest values) biased the faint emission at a dynamic range
+    of ~1e5 (ln I0 rms error 0.53 for the background and 0.17 for O0 after 14 majors, vs. 0.06 / 0.02 in float64).
+    Keep float64 unless a mixed-precision scheme keeps the faint part exact.
+    """
+    single = str(dtype) in ("float32", "single")
+    if not single and str(dtype) not in ("float64", "double"):
+        raise ValueError(f"conv dtype must be 'float32' or 'float64', got {dtype!r}")
+
+    def cast(a):
+        a = jnp.asarray(a)
+        if jnp.iscomplexobj(a):
+            return a.astype(jnp.complex64 if single else jnp.complex128)
+        return a.astype(jnp.float32 if single else jnp.float64)
+
+    for m in (model, getattr(model, "psf_conv", None)):
+        if m is None:
+            continue
+        for att in ("fft_kernel", "kernel_high", "kernel_low"):
+            if hasattr(m, att):
+                setattr(m, att, cast(getattr(m, att)))
+    return model
+

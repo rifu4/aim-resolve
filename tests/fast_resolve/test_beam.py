@@ -168,7 +168,7 @@ class TestLikelihoodOption:
         obs = SimpleNamespace(freq=FREQ, weight=np.ones((1, 4, 3)), vis=np.zeros((1, 4, 3)))
         obs.to_double_precision = lambda: obs
         R = SimpleNamespace(adjoint=lambda v: SimpleNamespace(val=np.zeros((3, 8, 8))))
-        monkeypatch.setattr(lh_mod, "build_exact_responses", lambda *a: (R, None, "RNR", "RNR_l"))
+        monkeypatch.setattr(lh_mod, "build_exact_responses", lambda *a, **k: (R, None, "RNR", "RNR_l"))
         monkeypatch.setattr(lh_mod, "makeOp", lambda w: (lambda v: v))
 
         def psf_build(*, sky, **kw):

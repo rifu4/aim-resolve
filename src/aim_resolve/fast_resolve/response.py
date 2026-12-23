@@ -71,6 +71,7 @@ def build_exact_responses(
     grid,
     freq=None,
     freq_bounds=None,
+    nthreads=24,
 ):
     """Build exact RNR response operators for fast-resolve.
 
@@ -88,6 +89,8 @@ def build_exact_responses(
     freq_bounds : array-like, optional
         Explicit channel-bin bounds for the model frequencies (see
         `frequency_domain`). Default is None (resolve's midpoint bins).
+    nthreads : int, optional
+        Threads of the wgridder (CPU). Default is 24 (the account's CPU quota; parallel runs share it).
 
     Returns
     -------
@@ -113,13 +116,13 @@ def build_exact_responses(
     fdom = frequency_domain(freq, freq_bounds if freq.size > 1 else None)
     sky_dom = rve.default_sky_domain(sdom=sdom, fdom=fdom)
     R = rve.InterferometryResponse(
-        observation, sky_dom, True, 1e-9, verbosity=0, nthreads=8
+        observation, sky_dom, True, 1e-9, verbosity=0, nthreads=nthreads
     )
 
     sdom_l = ift.RGSpace(tuple(2 * s for s in grid.shape), distances=sdom.distances)
     sky_dom_l = rve.default_sky_domain(sdom=sdom_l, fdom=fdom)
     R_l = rve.InterferometryResponse(
-        observation, sky_dom_l, True, 1e-9, verbosity=0, nthreads=8
+        observation, sky_dom_l, True, 1e-9, verbosity=0, nthreads=nthreads
     )
 
     if freq.size > 1:
@@ -208,45 +211,90 @@ class ChannelResidual:
         Response whose adjoint gives the dirty image (the binned ``R``); None
         if only per-channel responses are needed.
     nthreads : int, optional
-        Threads of the per-channel responses. Default is 16.
+        Threads of the per-channel responses. Default is 24.
+    chunk : int, optional
+        Channels per adjoint gridder call (memory: rows x chunk complex values).
+        Default is 16.
+
+    Notes
+    -----
+    Memory: only the uvw coordinates, the channel frequencies and the weights
+    of ``obs`` are kept (the weights as a reference, shared with the ``N_inv``
+    of the RNR operators), not the visibilities, which are freed once the
+    dirty image of the likelihood is built. ``__call__`` works on chunks of
+    channels of one bin (model visibilities per channel, weighting, one
+    adjoint per chunk, summed into the bin), so it never holds the full
+    (row, channel) array: R^+ of a bin is the sum of R^+ over its channels,
+    so the result equals the binned adjoint up to rounding and the gridder
+    accuracy (epsilon 1e-9; measured: 1e-10 relative).
     """
 
-    def __init__(self, obs, grid, freq, R_adjoint, freq_bounds=None, nthreads=16):
-        self.obs = obs
+    def __init__(self, obs, grid, freq, R_adjoint, freq_bounds=None, nthreads=24, chunk=16):
+        self.chunk = int(chunk)
         self.grid = grid
         self.freq = np.asarray(freq, dtype="float64")
-        self.R = R_adjoint
         self.nthreads = nthreads
         bounds = frequency_domain(self.freq, freq_bounds).binbounds()
         self.nu = np.asarray(obs.freq, dtype="float64")
         self.chan_bin = np.clip(np.searchsorted(bounds, self.nu, side="right") - 1, 0, self.freq.size - 1)
-        self.N_inv = ift.makeOp(obs.weight)
+        if obs.vis.shape[0] != 1:
+            raise ValueError("ChannelResidual needs Stokes-I data (one polarization).")
+        self.uvw = np.asarray(obs.uvw, dtype="float64")
+        self.weight = obs.weight.val[0]  # (row, channel), a view of the observation's weights
+        self.nrow = self.weight.shape[0]
+        # spatial domains: of the model sky (forward) and of the dirty image (adjoint, e.g. the padded grid of R_l)
+        self.sdom = ift.RGSpace(self.grid.shape, distances=self.grid.dis / self.grid.fac)
+        self.sdom_adj = self.sdom if R_adjoint is None else R_adjoint.domain[-1]
+        self.out_shape = (self.freq.size,) + self.sdom_adj.shape
 
-    def _response(self, c):
-        import resolve as rve
+    def _single(self, sdom, nu):
+        """Response of the channel(s) at ``nu`` (scalar or array) on ``sdom``: image -> (row, len(nu))."""
+        from resolve.response import SingleResponse
 
-        oc = self.obs.get_freqs_by_slice(slice(c, c + 1))
-        sdom = ift.RGSpace(self.grid.shape, distances=self.grid.dis / self.grid.fac)
-        dom = rve.default_sky_domain(sdom=sdom, fdom=rve.IRGSpace(oc.freq))
-        R = rve.InterferometryResponse(oc, dom, True, 1e-9, verbosity=0, nthreads=self.nthreads)
-        return R @ ift.DomainChangerAndReshaper(R.domain[3], R.domain)
+        return SingleResponse(sdom, self.uvw, np.atleast_1d(np.asarray(nu, dtype="float64")), do_wgridding=True,
+                              epsilon=1e-9, nthreads=self.nthreads)
 
-    def predict(self, sky):
-        """Model visibilities (row, channel) of the intrinsic sky cube ``sky``."""
+    def _channel_sky(self, sky, slope, c):
         from .beam import build_primary_beam
 
+        nu, k = self.nu[c], self.chan_bin[c]
+        s_c = sky[k] * (nu / self.freq[k]) ** slope[k]
+        return s_c * np.asarray(build_primary_beam(self.grid, [nu], channel_average=False), dtype="float64")
+
+    def _prepare(self, sky):
         sky = np.asarray(sky, dtype="float64")
-        slope = np.gradient(np.log(np.clip(sky, 1e-300, None)), np.log(self.freq), axis=0)
-        vis = np.zeros(self.obs.vis.shape[1:], dtype="complex128")
-        for c, nu in enumerate(self.nu):
-            k = self.chan_bin[c]
-            s_c = sky[k] * (nu / self.freq[k]) ** slope[k]
-            s_c = s_c * np.asarray(build_primary_beam(self.grid, [nu], channel_average=False), dtype="float64")
-            R = self._response(c)
-            vis[:, c] = np.asarray(R(ift.makeField(R.domain, s_c)).val).reshape(-1)
+        return sky, np.gradient(np.log(np.clip(sky, 1e-300, None)), np.log(self.freq), axis=0)
+
+    def predict(self, sky, channels=None):
+        """Model visibilities (row, channel) of the intrinsic sky cube ``sky`` (all or the given channels)."""
+        sky, slope = self._prepare(sky)
+        channels = range(self.nu.size) if channels is None else list(channels)
+        vis = np.zeros((self.nrow, len(channels)), dtype="complex128")
+        for i, c in enumerate(channels):
+            R = self._single(self.sdom, self.nu[c])
+            vis[:, i] = np.asarray(R(ift.makeField(R.domain, self._channel_sky(sky, slope, c))).val).reshape(-1)
         return vis
 
-    def __call__(self, sky):
-        """Dirty image ``R^+ N^-1 R(sky per channel)`` on the bins of ``R``."""
-        v = ift.makeField(self.R.target, self.predict(sky)[None])
-        return np.asarray(self.R.adjoint(self.N_inv(v)).val)
+    def __call__(self, sky, chunk=None):
+        """Dirty image ``R^+ N^-1 R(sky per channel)`` on the bins of ``R``.
+
+        Model visibilities per channel (each channel has its own sky); the
+        adjoint for chunks of up to ``chunk`` channels of the same bin in one
+        gridder call (memory: rows x chunk complex values, ~1.2 GB for the
+        full 961-1503 MHz data and chunk 16).
+        """
+        chunk = chunk or self.chunk
+        sky, slope = self._prepare(sky)
+        out = np.zeros(self.out_shape, dtype="float64")
+        for k in range(self.freq.size):
+            chans = np.flatnonzero(self.chan_bin == k)
+            for i0 in range(0, chans.size, chunk):
+                cc = chans[i0 : i0 + chunk]
+                v = np.empty((self.nrow, cc.size), dtype="complex128")
+                for j, c in enumerate(cc):
+                    R = self._single(self.sdom, self.nu[c])
+                    v[:, j] = np.asarray(R(ift.makeField(R.domain, self._channel_sky(sky, slope, c))).val).reshape(-1)
+                v *= self.weight[:, cc]
+                Ra = self._single(self.sdom_adj, self.nu[cc])
+                out[k] += np.asarray(Ra.adjoint(ift.makeField(Ra.target, v)).val)
+        return out
