@@ -86,7 +86,7 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "**/__init__.py" = ["F401"]  # re-exports
 "tests/**" = ["B", "SIM"]
-"steering/**" = ["B", "SIM"]
+"workflow/**" = ["B", "SIM"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["aim_resolve"]

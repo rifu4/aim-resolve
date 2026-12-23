@@ -5,8 +5,8 @@
 # (the Claude process ends afterwards), and snakemake is started again. Repeats until done.
 #
 # usage (from anywhere; best inside tmux/screen so it survives logging out):
-#   steering/run_with_claude.sh <config.yml> <cuda_device>
-#   e.g. tmux new -s agent 'steering/run_with_claude.sh config/fast_sf.yml 0'
+#   workflow/run_with_claude.sh <config.yml> <cuda_device>
+#   e.g. tmux new -s agent 'workflow/run_with_claude.sh config/fast_sf.yml 0'
 #
 # environment (optional):
 #   CLAUDE_BIN       path of the claude executable (default: `claude` on PATH, else the one

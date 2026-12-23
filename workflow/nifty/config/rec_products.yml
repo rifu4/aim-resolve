@@ -1,7 +1,7 @@
 # FITS products and plots of a reconstruction:
 #   python nifty/save_rec.py --config nifty/config/rec_products.yml --cuda_device 0
 #   python nifty/plot_rec.py --config nifty/config/rec_products.yml
-# Paths are relative to steering/. All keys and their defaults: FITS_DEFAULTS in save_rec.py,
+# Paths are relative to the working directory. All keys and their defaults: FITS_DEFAULTS in save_rec.py,
 # PLOT_DEFAULTS (and the *_DEFAULTS of its subsections) in plot_rec.py.
 # This example: the multi-frequency run of the paper (ESO 137-006 / ESO 137-007).
 

@@ -127,7 +127,7 @@ def _detect_script():
     import importlib.util
     import pathlib
 
-    path = pathlib.Path(__file__).parents[1] / "steering" / "scripts" / "detect.py"
+    path = pathlib.Path(__file__).parents[1] / "workflow" / "scripts" / "detect.py"
     spec = importlib.util.spec_from_file_location("detect_script", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

@@ -205,4 +205,3 @@ cython_debug/
 .cursorignore
 .cursorindexingignore
 # reference reconstructions (uSARA / AIRI FITS, large data files)
-steering/paper/fits/

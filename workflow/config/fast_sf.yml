@@ -1,14 +1,10 @@
 ---
 
-# fast_sf.yml on a 1536 px grid (4.7 arcsec instead of 7.0 arcsec for 2 deg): the grid reaches 22,000 lambda,
-# only 0.36 % of the visibilities lie beyond it (1024 px: 2.8 %, effective resolution 9.4 instead of 14 arcsec).
-# All settings in pixels are scaled by 1.5 so that they cover the same angular sizes as in fast_sf.yml.
-
 # specify the main pipeline settings (output directory, key, number of iterations, and the trained U-Net)
-odir: runs/fast_vi_1f_1536_1z_agent4
+odir: runs/fast_vi_1f_1024_1z_agent4
 key: 42
 
-n_it: 5   # iteration 4 added Nov 9 (was 4)
+n_it: 4
 
 # additional plots (saved if true)
 callback: true
@@ -32,7 +28,7 @@ likelihood:
     scaling: true
 
 grid_bg:
-  space: [1536, 1536]   # 4.7 arcsec pixels
+  space: [1024, 1024]
   fov: [2deg, 2deg]
 
 ---
@@ -150,7 +146,7 @@ base_clu:
   min_samples: 2
 
 # source detection: unet (uses base_seg/base_clu), agent (Claude API) or manual (agent task
-# answered by hand or by steering/run_with_claude.sh, no API): the detect rule writes
+# answered by hand or by workflow/run_with_claude.sh, no API): the detect rule writes
 # {odir}/agent/{it}_task/task.md and stops; write {odir}/agent/{it}_submission.json and rerun
 # snakemake to continue
 base_detect:
@@ -162,19 +158,13 @@ base_agent:
   obj_threshold: 1.0e-3
   obj_min_frac: 0.1
   compact_threshold: 0.05
-  # pixel sizes x 1.5 (1024 -> 1536 px)
-  merge_dist: 7.5      # 5 at 1024 px
-  pair_dist: 60.0      # 40 at 1024 px
-  compact_box: 12      # 8 at 1024 px
-  snap_radius: 4       # 3 at 1024 px
-  view_px: 1024        # 768 at 1024 px: renders keep about the same zoom
 
 # overwrite the default modelling settings
 base_model:
   zoom: 1
   masks:
     margin_fac: 0.1    # was 0.2: the agent masks follow the objects closely, 10% keeps the boxes compact
-    margin_min: 8      # 5 at 1024 px; small objects of up to ~32 px still fit a 48 px tile
+    margin_min: 5      # minimum margin around compact sources (small objects of up to ~22 px still fit a 32 px tile)
     max_objects: 8     # was 5: lobe groups wider than a tile become objects, extra ones would be dropped
   points: true
   objects:
@@ -182,7 +172,7 @@ base_model:
       mean_fac: 0.2
       std_fac: 0     # fixed taper (no prior)
   tiles:
-    tile_size: 48      # 32 at 1024 px (same 3.75 arcmin)
+    tile_size: 32
     gaussian:
       mean_fac: 0.2
       std_fac: 0     # fixed taper (no prior)

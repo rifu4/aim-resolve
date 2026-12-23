@@ -4,7 +4,7 @@ The agent first decides on the current reconstruction only (the blind submission
 compares the blind decisions with the final decisions of all previous iterations (their submissions,
 candidates and models) and writes the disagreements, the source tracks and hints from the previous
 posterior to ``agent/{it}_task/diff.md`` with one image per disagreement. In phase 2 the agent settles
-the disagreements and writes the final submission (see ``steering/PLAN_agent_detection.md``).
+the disagreements and writes the final submission (see the detect rule in ``workflow/snakefile``).
 
 All positions are compared in continuous base pixels: pixel p of the base grid covers [p, p + 1), so a
 pixel q of a grid zoomed by z has its centre at (q + 0.5) / z. Iterations detected at different zooms

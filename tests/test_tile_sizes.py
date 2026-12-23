@@ -68,7 +68,7 @@ class TestClasses:
 
 
 def _model_script():
-    path = os.path.join(os.path.dirname(__file__), "..", "steering", "scripts", "model.py")
+    path = os.path.join(os.path.dirname(__file__), "..", "workflow", "scripts", "model.py")
     spec = importlib.util.spec_from_file_location("model_script", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

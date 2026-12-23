@@ -129,7 +129,7 @@ def test_model_step_marks_residual_only_components(tmp_path):
     import json
     import pathlib
 
-    path = pathlib.Path(__file__).parents[1] / "steering" / "scripts" / "model.py"
+    path = pathlib.Path(__file__).parents[1] / "workflow" / "scripts" / "model.py"
     spec = importlib.util.spec_from_file_location("model_script", path)
     ms = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ms)

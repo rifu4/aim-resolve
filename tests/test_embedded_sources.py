@@ -86,7 +86,7 @@ def test_submission_fields_and_history_status():
 
 
 def _model_script():
-    path = pathlib.Path(__file__).parents[1] / "steering" / "scripts" / "model.py"
+    path = pathlib.Path(__file__).parents[1] / "workflow" / "scripts" / "model.py"
     spec = importlib.util.spec_from_file_location("model_script", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

@@ -1,7 +1,7 @@
 """Report of one pipeline iteration: fit, components, decisions of detection, model step and pre-fit, prior
 excitations, hints for the next detection and the time of every step, as ``{odir}/report/{it}_report.md``.
 
-Written after every reconstruction (``steering/scripts/reconstruct.py``) and on demand for existing runs::
+Written after every reconstruction (``workflow/scripts/reconstruct.py``) and on demand for existing runs::
 
     python -m aim_resolve.report runs/fast_vi_1f_1536_1z_agent43 2 --compare runs/fast_vi_1f_1536_1z_agent4
 

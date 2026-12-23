@@ -46,7 +46,7 @@ build_from_yml(cfg)
 
 ## Running the Snakemake pipeline
 
-The pipeline lives in `steering/`. There are three modes:
+The pipeline lives in `workflow/`. There are three modes:
 
 | Mode | Response | Use case |
 |---|---|---|
@@ -54,10 +54,10 @@ The pipeline lives in `steering/`. There are three modes:
 | `radio` | Radio interferometric | Real visibility data |
 | `fast` | Fast-resolve | Large-scale radio data |
 
-Set the mode and parameters in `steering/config/snake.yml`, then run:
+Set the mode and parameters in `workflow/config/snake.yml`, then run:
 
 ```bash
-cd steering
+cd workflow
 snakemake --cores 1
 # with GPU:
 snakemake --cores 1 --config cuda_device=0
