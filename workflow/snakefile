@@ -1,0 +1,192 @@
+# Snakemake workflow for the AIM-Resolve iterative reconstruction pipeline.
+#
+# This pipeline performs iterative sky model reconstruction consisting of:
+#   0. Initialize the configuration and run a first background-only reconstruction.
+#   1..n For each subsequent iteration:
+#       a) Detect point sources and extended objects in the current reconstruction.
+#       b) Build an enhanced sky model incorporating the detected components.
+#       c) Pre-fit: transition samples from the old to the new model domain.
+#       d) Reconstruct: optimize the enhanced sky model via variational inference.
+#
+# Usage:
+#   snakemake --configfile config/snake.yml
+#   snakemake --cores 16 --config file=config/snake.yml cuda_device=0
+#   snakemake --cores 16 --config file=config/snake.yml cuda_device=0,1 gpu_allocator=bfc gpu_mem_fraction=0.8
+#
+# Command line keys (--config):
+#   cuda_device      : str   - CUDA device(s), e.g. "0" or "0,1" (several GPUs are used by the
+#                              reconstruction steps); empty for CPU.
+#   gpu_allocator    : str   - XLA GPU allocator: platform (default; allocated and freed directly,
+#                              no out-of-memory errors from pool fragmentation), bfc (memory pool,
+#                              JAX's default) or cuda_async. Default: the environment setting if
+#                              there is one, else platform (bfc if one of the pool options is given).
+#   gpu_preallocate  : bool  - Reserve the memory pool up front (bfc only).
+#   gpu_mem_fraction : float - Size or upper limit of the memory pool as a fraction of the GPU
+#                              memory (bfc only).
+#   (same behaviour as nifty/start_rec.py and nifty/extend_rec.py)
+#   threads          : int   - CPU threads of the pre-fit and reconstruction steps (default 16),
+#                              e.g. for the ducc0 gridder building the fast-resolve kernels.
+#                              Snakemake sets OMP_NUM_THREADS etc. to a rule's threads and caps them
+#                              at --cores, so run with --cores >= threads (e.g. --cores 16).
+#
+# Configuration keys (loaded from the YAML file specified by ``file``):
+#   odir   : str  - Output directory for all pipeline artifacts.
+#   n_it   : int  - Total number of reconstruction iterations.
+#   data   : dict - Data section containing at least ``fname`` (path to the data file).
+
+import os
+
+cuda_device = config.get('cuda_device', '')
+
+if str(cuda_device) == '':
+    os.environ['JAX_PLATFORM_NAME'] = 'cpu'
+else:
+    os.environ['CUDA_VISIBLE_DEVICES'] = str(cuda_device)
+    # GPU memory: the options override the environment; default allocator "platform" (no pool, so
+    # no out-of-memory errors from fragmentation), the pool ("bfc") if it is configured
+    gpu_allocator = config.get('gpu_allocator')
+    gpu_preallocate = str(config.get('gpu_preallocate', False)).lower() in ('true', '1', 'yes')
+    gpu_mem_fraction = config.get('gpu_mem_fraction')
+    if gpu_allocator is not None:
+        os.environ['XLA_PYTHON_CLIENT_ALLOCATOR'] = str(gpu_allocator)
+    else:
+        pool = gpu_preallocate or gpu_mem_fraction is not None
+        os.environ.setdefault('XLA_PYTHON_CLIENT_ALLOCATOR', 'bfc' if pool else 'platform')
+    if gpu_preallocate:
+        os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'true'
+    os.environ.setdefault('XLA_PYTHON_CLIENT_PREALLOCATE', 'false')
+    if gpu_mem_fraction is not None:
+        os.environ['XLA_PYTHON_CLIENT_MEM_FRACTION'] = str(gpu_mem_fraction)
+
+
+from aim_resolve import yaml_load
+
+file = config.get('file', 'config/snake.yml')
+dct = yaml_load(file)
+
+odir = dct['odir']
+n_it = dct['n_it']
+data = dct['data']['fname']
+
+base = f'{odir}/files/base.yml'
+
+# CPU threads of the compute-heavy steps (Snakemake would otherwise set OMP_NUM_THREADS=1)
+n_threads = int(config.get('threads', 16))
+
+
+
+# --- Target rule ---
+# Requests the final reconstruction file, triggering the full pipeline.
+rule all:
+    input:
+        f'{odir}/files/{n_it-1}_rec.pkl'
+
+
+
+# --- Iteration 0: Initialization ---
+# Generate the initial configuration file from the base model YAML and pipeline settings.
+rule:
+    name:
+        '0. model'
+    input:
+        m = 'config/0_mdl.yml',
+    output:
+        f'{odir}/files/0_pre.yml',
+    params:
+        s = file
+    shell:
+        'python3 scripts/initialize.py {input.m} config/base.yml {params.s}'
+
+
+
+# --- Iteration 0: Background reconstruction ---
+# Optimize the initial background-only sky model to obtain a first reconstruction.
+rule:
+    name:
+        f'0. reconstruct'
+    input:
+        p = f'{odir}/files/0_pre.yml',
+        d = data,
+    output:
+        f'{odir}/files/0_rec.pkl',
+    threads:
+        n_threads
+    params:
+        t = {},
+        b = base,
+        i = 0,
+    shell:
+        'python3 scripts/reconstruct.py {input.p} {params.t} {params.b} {params.i}'
+
+
+
+# --- Iterations 1..n_it-1: Iterative source detection and reconstruction ---
+for it in range(1, n_it):
+
+    # Step a) Detect point sources and extended objects in the previous reconstruction.
+    rule:
+        name:
+            f'{it}. detect'
+        input:
+            o = f'{odir}/files/{it-1}_rec.pkl',
+        output:
+            f'{odir}/files/{it}_det.npz',
+        params:
+            b = base,
+            i = it,
+        shell:
+            'python3 scripts/detect.py {input.o} {params.b} {params.i}'
+
+
+    # Step b) Build an enhanced sky model with detected point sources and objects.
+    rule:
+        name:
+            f'{it}. model'
+        input:
+            p = f'{odir}/files/{it-1}_pre.yml',
+            o = f'{odir}/files/{it-1}_rec.pkl',
+            d = f'{odir}/files/{it}_det.npz',
+        output:
+            f'{odir}/files/{it}_mdl.yml',
+        params:
+            b = base,
+            i = it,
+        shell:
+            'python3 scripts/model.py {input.p} {input.o} {input.d} {params.b} {params.i}'
+
+
+    # Step c) Transition samples from the old to the new sky model domain.
+    rule:
+        name:
+            f'{it}. pre-fit'
+        input:
+            m = f'{odir}/files/{it}_mdl.yml',
+        output:
+            f'{odir}/files/{it}_pre.yml',
+        threads:
+            n_threads
+        params:
+            r = f'{odir}/opt/{it-1}_rec/last.pkl',
+            b = base,
+            i = it,
+        shell:
+            'python3 scripts/pre_fit.py {input.m} {params.r} {params.b} {params.i}'
+
+
+    # Step d) Optimize the enhanced sky model via variational inference.
+    rule:
+        name:
+            f'{it}. reconstruct'
+        input:
+            m = f'{odir}/files/{it}_pre.yml',
+            d = data,
+        output:
+            f'{odir}/files/{it}_rec.pkl',
+        threads:
+            n_threads
+        params:
+            t = f'{odir}/opt/{it}_pre/last.pkl',
+            b = base,
+            i = it,
+        shell:
+            'python3 scripts/reconstruct.py {input.m} {params.t} {params.b} {params.i}'

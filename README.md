@@ -17,7 +17,7 @@ Initialized with a single background model capturing the whole field of view in 
 - **(d) Reconstruction**: The pre-fitted model is further optimized on the data. The individual components can be added together to compose a full sky image, allowing for object detection in the next iteration.
 
 
-These individual steps are implemented as rules in the [snakefile](steering/snakefile) by building output files from input files using specific python scripts.
+These individual steps are implemented as rules in the [snakefile](workflow/snakefile) by building output files from input files using specific python scripts.
 
 
 ## Installation
@@ -56,9 +56,9 @@ There are 3 different modes the pipeline can be used with:
 
 - `fast`: same as radio, but using the fast-resolve algorithm for inference
 
-The mode needs to be specified at the beginning of the snakemake [config](steering/config/snake.yml) file along with the output directory, the jax random key and the total number of pipelne iterations. Moreover, the config file sets the resolution and field of view of the background model as well as the to be reconstructed data, and various other modeling and optimization parameters.
+The mode needs to be specified at the beginning of the snakemake [config](workflow/config/snake.yml) file along with the output directory, the jax random key and the total number of pipelne iterations. Moreover, the config file sets the resolution and field of view of the background model as well as the to be reconstructed data, and various other modeling and optimization parameters.
 
-To run the snakemake pipeline, change directory to the `steering` folder and run
+To run the snakemake pipeline, change directory to the `workflow` folder and run
 ```
 snakemake --cores 1
 ```
@@ -70,7 +70,7 @@ snakemake --cores 1 --config file=<cfg-file> --cuda_device=0
 
 ### Extend aim-resolve results
 
-After the end of an aim-resolve pipeline run, it possible to extend the final multi-component model e.g. to multiple frequencies or to increase the resolution of the detected components. To do so, use a extension config file (e.g. the [zoom](steering/nifty/config/zoom_ext.yml) extension file) to specify the desired extension mode (`freq` or `zoom`) and parameters, the output directory of the pipeline run, and the model configuration file to start from. Inside the `steering` folder run
+After the end of an aim-resolve pipeline run, it possible to extend the final multi-component model e.g. to multiple frequencies or to increase the resolution of the detected components. To do so, use a extension config file (e.g. the [zoom](workflow/nifty/config/zoom_ext.yml) extension file) to specify the desired extension mode (`freq` or `zoom`) and parameters, the output directory of the pipeline run, and the model configuration file to start from. Inside the `workflow` folder run
 ```
 python3 nifty/extend_rec.py --config <ext-file> --cuda_device 0
 ```
@@ -78,7 +78,7 @@ python3 nifty/extend_rec.py --config <ext-file> --cuda_device 0
 
 ### Optimize multi-component models using NIFTy
 
-In general, it is possible to run a NIFTy optimization with a pre-defined multi-component model. Tod do so, specify the model and optimization parameters in the desired NIFTy config file (e.g. the [CygnusA](steering/nifty/config/cyg.yml) config file). Inside the `steering` folder run
+In general, it is possible to run a NIFTy optimization with a pre-defined multi-component model. Tod do so, specify the model and optimization parameters in the desired NIFTy config file (e.g. the [CygnusA](workflow/nifty/config/cyg.yml) config file). Inside the `workflow` folder run
 ```
 python3 nifty/nifty_rec.py --config <cfg-file> --cuda_device 0
 ```
@@ -86,7 +86,7 @@ python3 nifty/nifty_rec.py --config <cfg-file> --cuda_device 0
 
 ### Generate image data
 
-To generate image data, specify the desired data parameters in the data [config](steering/data/config/data.yml) file. Inside the `steering` folder run
+To generate image data, specify the desired data parameters in the data [config](workflow/data/config/data.yml) file. Inside the `workflow` folder run
 ```
 python3 data/data_gen.py --config <data-file>
 ```
@@ -94,7 +94,7 @@ python3 data/data_gen.py --config <data-file>
 
 ### Train the U-Net on image data
 
-To train the U-Net on generated image data, specify the desired data and training parameters in the train [config](steering/train/config/unet.yml) file. Inside the `steering` folder run
+To train the U-Net on generated image data, specify the desired data and training parameters in the train [config](workflow/train/config/unet.yml) file. Inside the `workflow` folder run
 ```
 python3 train/train_model.py --config <train-file>
 ```

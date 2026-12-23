@@ -1,0 +1,319 @@
+---
+
+base_opt.0:
+  n_total_iterations: 10
+  n_major_iterations: 10
+  n_minor_iterations: 2
+  n_samples: 2
+  draw_linear_kwargs:
+    cg_name: SL
+    cg_kwargs:
+      absdelta: 1.0e-11
+      miniter: 2*[100] + 2*[200] + 2*[350] + 2*[500] + 2*[1000]
+      maxiter: 2*[100] + 2*[200] + 2*[350] + 2*[500] + 2*[1000]
+  nonlinearly_update_kwargs:
+    minimize_kwargs:
+      name: SN
+      xtol: 0.0001
+      cg_kwargs:
+        name: null
+      miniter: 0
+      maxiter: 10
+  kl_kwargs:
+    minimize_kwargs:
+      name: M
+      absdelta: 1.0e-10
+      cg_kwargs:
+        name: null
+        miniter: 2*[5] + 2*[10] + [20]
+      miniter: 2*[5] + 2*[10] + 2*[20] + 2*[35] + 2*[50]
+      maxiter: 2*[5] + 2*[10] + 2*[20] + 2*[35] + 2*[50]
+      energy_reduction_factor: 0.001
+  sample_mode: 4*[linear_resample] + [nonlinear_resample]
+
+base_opt.n:
+  n_total_iterations: 10
+  n_major_iterations: 10
+  n_minor_iterations: 2
+  n_samples: 2
+  draw_linear_kwargs:
+    cg_name: SL
+    cg_kwargs:
+      absdelta: 1.0e-11
+      miniter: 1000
+      maxiter: 2000
+  nonlinearly_update_kwargs:
+    minimize_kwargs:
+      name: SN
+      xtol: 0.0001
+      cg_kwargs:
+        name: null
+      miniter: 10
+      maxiter: 20
+  kl_kwargs:
+    minimize_kwargs:
+      name: M
+      absdelta: 1.0e-10
+      cg_kwargs:
+        name: null
+        miniter: 20
+      miniter: 100
+      maxiter: 200
+      energy_reduction_factor: 0.001
+  sample_mode: 6*[nonlinear_resample] + [nonlinear_update]   # keep the samples in the last iterations
+
+base_trans:
+  # early stopping of every pre-fit fit (background, objects, tiles, zoom-fits): stop once the fitted image changes by
+  # less than rel_change per KL step (metric), patience times in a row, not before min_iterations. agent42 it 2, Nov 11:
+  # background after KL 10 (54 % of its time saved, error 0.001 dex), points after KL 5; objects and tiles run all
+  # steps (they still change by 15-30 % per pixel at KL 15); rel_change 0 only prints the change
+  early_stop:
+    metric: log       # per-pixel change of log(image): faint structure counts (Nov 11; the L2 change stopped objects and tiles
+                      # after 7-10 of 15 steps with errors of 0.13-0.29 dex, agent42 it 2); background and points still stop early
+    rel_change: 0.02
+    min_iterations: 5
+    patience: 3
+  n_total_iterations: 10
+  n_samples: 1
+  draw_linear_kwargs:
+    cg_name: SL
+    cg_kwargs:
+      absdelta: 1.0e-11
+      miniter: 2*[100] + 2*[200] + 2*[350] + 2*[500] + 2*[1000]
+      maxiter: 2*[100] + 2*[200] + 2*[350] + 2*[500] + 2*[1000]
+  nonlinearly_update_kwargs:
+    minimize_kwargs:
+      name: SN
+      xtol: 0.0001
+      cg_kwargs:
+        name: null
+      miniter: 0
+      maxiter: 10
+  kl_kwargs:
+    minimize_kwargs:
+      name: M
+      absdelta: 1.0e-10
+      cg_kwargs:
+        name: null
+        miniter: 2*[5] + 2*[10] + [20]
+      miniter: 2*[5] + 2*[10] + 2*[20] + 2*[35] + 2*[50]
+      maxiter: 2*[5] + 2*[10] + 2*[20] + 2*[35] + 2*[50]
+      energy_reduction_factor: 0.001
+  sample_mode: 4*[linear_resample] + [nonlinear_resample]
+
+---
+
+base_seg:
+  seg_model:
+    name: unet1024_dice30
+    odir: train/files
+  transform:
+    log: true
+    normalize: true
+    standardize: false
+    rotate: false
+    flip: false
+  n_orders: 5
+  coordinates: false
+
+base_clu:
+  alg: dbscan
+  eps: 0.2
+  min_samples: 2
+
+# detection method: unet (U-Net + DBSCAN, uses base_seg/base_clu), agent (Claude API, uses base_agent)
+# or manual (same task as agent, answered by hand as {it}_submission.json, no API)
+base_prefit:
+  reset_noise: true   # every reconstruction starts its noise model at the prior (taken over, it grew each iteration)
+  nested_first: false # true: points and tiles are pre-fitted first and subtracted from the objects' targets
+  start_level: true   # start every object and tile fit at the flux of its target (zero mode shifted, offset kept)
+  refit_background: false   # true: after the components, the background once more on old - components outside the detections
+
+base_detect:
+  method: unet
+  edge_dist: 5      # drop detections within this many pixels of the field edge (0: keep all)
+
+base_agent:
+  model: claude-opus-5-5
+  effort: high
+  max_turns: 25
+  n_orders: 5
+  view_px: 768
+  min_contrast: 8.0   # was 20: sharp sources of contrast 8-19 were never candidates (agent42 it 4, Nov 11)
+  merge_dist: 5.0
+  pair_dist: 40.0
+  pair_ratio: 15.0
+  obj_threshold: 1.0e-3
+  obj_min_frac: 0.1
+  obj_bridge: 3   # pieces of an object closer than ~6 px count as one (gaps of a jet; agent44_m20 it 5 lost its outer jet)
+  compact_threshold: 0.05
+  compact_box: 8
+  snap_radius: 3
+  # detection over several iterations (manual mode, PLAN_agent_detection.md): the agent decides blind, the
+  # detect step compares with all previous iterations and writes agent/{it}_task/diff.md, the agent settles
+  # the disagreements in a second phase (run_with_claude.sh resumes its session)
+  history: false
+  # compact sources embedded in extended objects (PLAN_embedded_sources.md): the agent may submit candidates inside
+  # an object as embedded_ids / extra_embedded (rule in the prompt, local contrast in the candidate list); they become
+  # point sources on top of the object, fitted above their local level in the pre-fit
+  embedded: false
+  # detection stability: peaks with faint_contrast <= contrast < min_contrast in the inner field (70 % of the radius)
+  # become faint candidates (reviewed like the others instead of free additions by the agent), and extra compact
+  # sources below faint_contrast are dropped; 0: off (agent43 vs agent43h, it 2: same candidates accepted, but
+  # different extra sources)
+  faint_contrast: 0.0
+  # residual candidates (PLAN_residual_detection.md): compact peaks of the dirty residual of the last reconstruction
+  # (files/{it-1}_res.npz, in its local sigma) that no candidate covers become a third candidate list; the agent sees
+  # the sky and the residual; dipoles (misplaced model sources) are hints. residual_sigma: minimum peak in the inner
+  # field (70 % of the radius) and outside (agent44 it 0: 22 of the 23 sources missing in its reconstruction at 5-40
+  # sigma, 80 candidates with [5, 10])
+  residual: false
+  residual_sigma: [5.0, 10.0]
+
+---
+
+base_model:
+  # point promotion: a kept tile becomes a point source at its peak if at least `share` of its flux lies within `radius`
+  # base pixels of the peak in the previous posterior (mean and every sample); a promoted point stays a point while its
+  # detection is at most `keep_width` base px wide (default: smallest tile size - tile_pad), otherwise it is a tile again
+  promote:
+    enabled: false
+    radius: 2       # about one beam at 1536 px over 2 deg
+    share: 0.9      # 0.8 also takes tiles with a faint neighbour or a resolved blob (agent4 it3)
+    halo_max: 0.3   # a promoted point whose background halo (within halo_radius px) exceeds this share of its flux is a
+    halo_radius: 6  # resolved source: tile again, never promoted again (agent42 it 4: 6 of 26 points, halos up to 0.68)
+  # zoom factor of the components relative to grid_bg: one factor for all iterations, or a list with one factor per
+  # iteration (the last entry holds for later iterations), e.g. [1, 1, 1, 3, 3]: the model step of iteration 3 refines
+  # the grids, and the detection of iteration 4 runs on the zoomed reconstruction (pixel settings scaled by detect.py)
+  zoom: 1
+  zoom_bg: true      # the background on the zoomed grid as well (false: only the components are refined); default true since Nov 10
+  # stable boxes (PLAN_reuse.md, part B): a new component that is the same source as an old one keeps the old box,
+  # offset, prior and taper (section reuse.{it} of the model file, decisions in reuse/); the pre-fit copies them (part C).
+  reuse:
+    enabled: false
+    iou_min: 0.7       # intersection over union of the new and old mask supports
+    area_min: 0.7      # minimum ratio of the box areas (new / old), otherwise the box should shrink
+    fit_margin: 0.5    # the core of the new mask keeps this fraction of margin_min inside the old box
+  masks:
+    margin_fac: 0.1    # was 0.2: the agent masks follow the objects closely, 10% keeps the boxes compact
+    margin_min: 10     # was 5: minimum margin for the many small compact sources (tiles)
+    max_objects: 8     # was 5: lobe groups wider than a tile become objects, extra ones would be dropped
+  points: true
+  objects:
+    params_sf: params_sf_comp
+    params_mf: params_mf_comp
+    gaussian:
+      mean_fac: 0.2
+      std_fac: 0     # fixed taper (no prior)
+  tiles:
+    tile_size: 32
+    params_sf: params_sf_comp
+    params_mf: params_mf_comp
+    gaussian:
+      mean_fac: 0.2
+      std_fac: 0     # fixed taper (no prior)
+
+---
+
+# report after every reconstruction (report/{it}_report.md, also: python -m aim_resolve.report <odir> [it ...]):
+# fit, components, decisions, prior excitations, hints, times; compare: other runs for the chi^2 table and plot
+base_report:
+  compare: []
+  # dirty residual after every reconstruction (files/{it}_res.npz, plots/{it}_res.png; about 1-2 min on the CPU), needed
+  # for base_agent.residual
+  residual: true
+
+base_plot:
+  cmap: 'inferno'
+  norm: 'log'
+  vmin: ~
+  vmax: ~ 
+  cbar: true
+  ticks: 5
+  plot_grid: true
+  plot_label: true
+
+# style of the pipeline plots (plots/ and callback/; extra/ and trans/ use base_plot)
+base_style:
+  theme: dark           # dark (white axes and text) or light (black axes and text)
+  transparent: true     # transparent figure background
+  halo: true            # thin outline in the opposite color, readable on light and dark backgrounds
+  halo_width: 1.0       # halo width in points
+  dynamic_range: 1.0e+5 # vmin = vmax / dynamic_range (vmax: full-sky maximum or base_plot.vmax)
+  step_label: true      # pipeline step and iteration in a header line above the panels
+  rows: ~               # panel rows / columns (as plot_arrays); default as square as possible
+  cols: ~
+  fig_width: 8.0        # figure width in inches (equal for all plots, panels share it)
+  dpi: 300
+
+---
+
+# single-frequency version of the spectral (ubik) model: same spatial parameters as params_mf, so a
+# later frequency transition copies the sky exactly (spectral entries are not needed for one frequency)
+# spatial priors from the posterior of fast_vi_1f_1024_1z_agent2 (it 1): flexibility 0.05-0.46, fluctuations 0.5-1.4,
+# slope -1.2 to -1.55, zero mode 0.003-0.67 (was [1, 1], [3, 1], [-2, 0.5], [1.2, 0.4]: excitations of up to 10 sigma)
+params_sf:
+  zero_mode: [0.3, 0.3]
+  spatial_amplitude:
+    fluctuations: [1, 0.5]
+    loglogavgslope: [-1.4, 0.4]
+    flexibility: [0.2, 0.2]
+    asperity: [0.05, 0.05]   # was [0.2, 0.2]: background and central galaxy of agent3 at 0.005-0.008 (-3.5 to -4 sigma)
+
+params_mf:   # spatial part identical to params_sf (the frequency transition copies the sky)
+  zero_mode: [0.3, 0.3]
+  spatial_amplitude:
+    fluctuations: [1, 0.5]
+    loglogavgslope: [-1.4, 0.4]
+    flexibility: [0.2, 0.2]
+    asperity: [0.05, 0.05]
+  spectral_index:
+    mean: [-1, 0.5]
+    fluctuations: [1, 0.5]
+  spectral_amplitude:
+    loglogavgslope: [-1.4, 0.4]
+    flexibility: [0.2, 0.2]
+    asperity: [0.2, 0.2]
+  deviations:
+    process: wiener
+    sigma: [0.2, 0.08]
+
+# priors of the objects and tiles (base_model.objects/tiles.params_sf, params_mf): currently the same values as params_sf /
+# params_mf. A narrower zero mode matches the final posteriors (agent3: objects 0.008, tiles 4e-6), but the pre-fit needs the
+# freedom to correct the start offsets (agent4 with 0.02 and 0.1: o1 stayed at its start level)
+params_sf_comp:
+  zero_mode: [0.3, 0.3]   # as the background: 0.02 and 0.1 were too tight, the pre-fit could not lift the start offsets (o1 of agent4)
+  spatial_amplitude:
+    fluctuations: [1, 0.5]
+    loglogavgslope: [-1.4, 0.4]
+    flexibility: [0.2, 0.2]
+    asperity: [0.05, 0.05]
+
+params_mf_comp:   # params_mf with the zero mode of params_sf_comp
+  zero_mode: [0.3, 0.3]
+  spatial_amplitude:
+    fluctuations: [1, 0.5]
+    loglogavgslope: [-1.4, 0.4]
+    flexibility: [0.2, 0.2]
+    asperity: [0.05, 0.05]
+  spectral_index:
+    mean: [-1, 0.5]
+    fluctuations: [1, 0.5]
+  spectral_amplitude:
+    loglogavgslope: [-1.4, 0.4]
+    flexibility: [0.2, 0.2]
+    asperity: [0.2, 0.2]
+  deviations:
+    process: wiener
+    sigma: [0.2, 0.08]
+
+params_ps:
+  i0:
+    mean: 0
+    std: 1
+  alpha:
+    mean: -1
+    std: 0.5
+  deviations:
+    process: wiener
+    sigma: [0.2, 0.08]
