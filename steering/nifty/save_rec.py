@@ -6,8 +6,9 @@ products (``eso136-006_1053MHz_posterior_mean.fits``):
 
 - ``<prefix>_<nu>MHz_posterior_<tag>.fits``: sky brightness [mJy/arcsec^2] at every
   model frequency, the total sky in the primary HDU
-- ``<prefix>_spectral_index_posterior_<tag>.fits``: spectral index at the reference
-  frequency (multi-frequency models)
+- ``<prefix>_spectral_index_posterior_<tag>.fits``: the model's spectral index, the
+  least-squares slope through the reference frequency over the model frequencies (the slope
+  at u = QCOEF / 2; at the reference frequency: ALPHA - QCOEF * BETA) (multi-frequency models)
 - ``<prefix>_spectral_curvature_posterior_<tag>.fits``: spectral curvature
   (multi-frequency models with a curvature term)
 
@@ -583,6 +584,9 @@ def export(fits_cfg):
         hdr0["BTYPE"] = btype
         hdr0["REFFREQ"] = (ref_freq, f"[Hz] reference frequency of the {what}")
         hdr0["PRODUCT"] = label
+        if multi and freq_hz.size >= 3:  # orthogonalisation constant of the curvature basis q(u) = u^2 - QCOEF u
+            u = np.log(freq_hz / ref_freq)
+            hdr0["QCOEF"] = (float(np.sum(u**3) / np.sum(u**2)), "k of q(u) = u^2 - k u, u = ln(nu/REFFREQ)")
         return hdr, hdr0
 
     # -----------------------------------------------------------------------------------------
@@ -616,14 +620,21 @@ def export(fits_cfg):
             write_hdus(hdus, f"{prefix}_{round(f / 1e6)}MHz_posterior_{tag}.fits")
 
     # -----------------------------------------------------------------------------------------
-    # Spectral index at nu_ref per component (multi-frequency models): the primary HDU holds
+    # Spectral index per component (multi-frequency models): the model's alpha, i.e. the least-squares
+    # slope of ln S against u = ln(nu / nu_ref) through the reference point over the model frequencies
+    # (the slope at u = k / 2, not at nu_ref; the slope at nu_ref is alpha - k beta). The primary HDU holds
     # the global keywords only, then the component layers. Overlapping tiles are combined
     # brightness-weighted, sum_i S_i alpha_i / sum_i S_i; the POINTS table gives the flux
     # density at nu_ref and the spectral index.
     # -----------------------------------------------------------------------------------------
     def write_spectral_index(lay, tag, label):
         hdr, hdr0 = spectral_header("SPECTRAL INDEX", label, "spectral index")
-        hdr0["COMMENT"] = f"Spectral index at REFFREQ per sky component ({label})."
+        hdr0["COMMENT"] = f"Spectral index ALPHA per sky component ({label}): model spectrum"
+        hdr0["COMMENT"] = "ln I = ln I(REFFREQ) + ALPHA u + BETA (u^2 - QCOEF u) + deviations,"
+        hdr0["COMMENT"] = "u = ln(nu/REFFREQ); deviations orthogonal to u and u^2 - QCOEF u."
+        hdr0["COMMENT"] = "ALPHA = least-squares slope of ln I through REFFREQ over the model"
+        hdr0["COMMENT"] = "frequencies = local slope at u = QCOEF/2 (not at REFFREQ); local"
+        hdr0["COMMENT"] = "slope at REFFREQ: ALPHA - QCOEF * BETA (BETA: spectral_curvature file)."
         hdr0["COMMENT"] = "Extensions: BG, O0..On (cutouts), TILES, TILECUBE; tables: TILEPOS, POINTS."
         hdus = [pyfits.PrimaryHDU(header=hdr0)]
         hdus.append(image_hdu(lay["bg_alpha"], hdr, "BG"))
@@ -643,7 +654,7 @@ def export(fits_cfg):
                     pyfits.Column("FLUX_REF", "E", unit="mJy", array=flux[:, ref_idx]),
                     pyfits.Column("ALPHA", "E", array=alpha),
                 ],
-                {"REFFREQ": (ref_freq, "[Hz] frequency of FLUX_REF and ALPHA")},
+                {"REFFREQ": (ref_freq, "[Hz] frequency of FLUX_REF; reference of ALPHA")},
             ))
         write_hdus(hdus, f"{prefix}_spectral_index_posterior_{tag}.fits")
 
@@ -656,7 +667,9 @@ def export(fits_cfg):
     # -----------------------------------------------------------------------------------------
     def write_spectral_curvature(lay, tag, label):
         hdr, hdr0 = spectral_header("SPECTRAL CURVATURE", label, "curvature")
-        hdr0["COMMENT"] = f"Spectral curvature (coefficient of ln(nu/REFFREQ)^2) per sky component ({label})."
+        hdr0["COMMENT"] = f"Spectral curvature BETA (coefficient of u^2, u = ln(nu/REFFREQ)) per sky"
+        hdr0["COMMENT"] = f"component ({label}): ln I = ln I(REFFREQ) + ALPHA u + BETA (u^2 - QCOEF u)"
+        hdr0["COMMENT"] = "+ deviations; d^2 ln I / d(ln nu)^2 = 2 BETA."
         hdr0["COMMENT"] = "Components without a curvature term are NaN."
         hdr0["COMMENT"] = "Extensions: BG, O0..On (cutouts), TILES, TILECUBE; tables: TILEPOS, POINTS."
         hdus = [pyfits.PrimaryHDU(header=hdr0)]
