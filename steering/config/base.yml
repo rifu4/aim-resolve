@@ -63,6 +63,16 @@ base_opt.n:
   sample_mode: 6*[nonlinear_resample] + [nonlinear_update]   # keep the samples in the last iterations
 
 base_trans:
+  # early stopping of every pre-fit fit (background, objects, tiles, zoom-fits): stop once the fitted image changes by
+  # less than rel_change per KL step (metric), patience times in a row, not before min_iterations. agent42 it 2, Nov 11:
+  # background after KL 10 (54 % of its time saved, error 0.001 dex), points after KL 5; objects and tiles run all
+  # steps (they still change by 15-30 % per pixel at KL 15); rel_change 0 only prints the change
+  early_stop:
+    metric: log       # per-pixel change of log(image): faint structure counts (Nov 11; the L2 change stopped objects and tiles
+                      # after 7-10 of 15 steps with errors of 0.13-0.29 dex, agent42 it 2); background and points still stop early
+    rel_change: 0.02
+    min_iterations: 5
+    patience: 3
   n_total_iterations: 10
   n_samples: 1
   draw_linear_kwargs:
@@ -115,6 +125,9 @@ base_clu:
 # or manual (same task as agent, answered by hand as {it}_submission.json, no API)
 base_prefit:
   reset_noise: true   # every reconstruction starts its noise model at the prior (taken over, it grew each iteration)
+  nested_first: false # true: points and tiles are pre-fitted first and subtracted from the objects' targets
+  start_level: true   # start every object and tile fit at the flux of its target (zero mode shifted, offset kept)
+  refit_background: false   # true: after the components, the background once more on old - components outside the detections
 
 base_detect:
   method: unet
@@ -126,24 +139,54 @@ base_agent:
   max_turns: 25
   n_orders: 5
   view_px: 768
-  min_contrast: 20.0
+  min_contrast: 8.0   # was 20: sharp sources of contrast 8-19 were never candidates (agent42 it 4, Nov 11)
   merge_dist: 5.0
   pair_dist: 40.0
   pair_ratio: 15.0
   obj_threshold: 1.0e-3
   obj_min_frac: 0.1
+  obj_bridge: 3   # pieces of an object closer than ~6 px count as one (gaps of a jet; agent44_m20 it 5 lost its outer jet)
   compact_threshold: 0.05
   compact_box: 8
   snap_radius: 3
+  # detection over several iterations (manual mode, PLAN_agent_detection.md): the agent decides blind, the
+  # detect step compares with all previous iterations and writes agent/{it}_task/diff.md, the agent settles
+  # the disagreements in a second phase (run_with_claude.sh resumes its session)
+  history: false
+  # compact sources embedded in extended objects (PLAN_embedded_sources.md): the agent may submit candidates inside
+  # an object as embedded_ids / extra_embedded (rule in the prompt, local contrast in the candidate list); they become
+  # point sources on top of the object, fitted above their local level in the pre-fit
+  embedded: false
+  # detection stability: peaks with faint_contrast <= contrast < min_contrast in the inner field (70 % of the radius)
+  # become faint candidates (reviewed like the others instead of free additions by the agent), and extra compact
+  # sources below faint_contrast are dropped; 0: off (agent43 vs agent43h, it 2: same candidates accepted, but
+  # different extra sources)
+  faint_contrast: 0.0
+  # residual candidates (PLAN_residual_detection.md): compact peaks of the dirty residual of the last reconstruction
+  # (files/{it-1}_res.npz, in its local sigma) that no candidate covers become a third candidate list; the agent sees
+  # the sky and the residual; dipoles (misplaced model sources) are hints. residual_sigma: minimum peak in the inner
+  # field (70 % of the radius) and outside (agent44 it 0: 22 of the 23 sources missing in its reconstruction at 5-40
+  # sigma, 80 candidates with [5, 10])
+  residual: false
+  residual_sigma: [5.0, 10.0]
 
 ---
 
 base_model:
+  # point promotion: a kept tile becomes a point source at its peak if at least `share` of its flux lies within `radius`
+  # base pixels of the peak in the previous posterior (mean and every sample); a promoted point stays a point while its
+  # detection is at most `keep_width` base px wide (default: smallest tile size - tile_pad), otherwise it is a tile again
+  promote:
+    enabled: false
+    radius: 2       # about one beam at 1536 px over 2 deg
+    share: 0.9      # 0.8 also takes tiles with a faint neighbour or a resolved blob (agent4 it3)
+    halo_max: 0.3   # a promoted point whose background halo (within halo_radius px) exceeds this share of its flux is a
+    halo_radius: 6  # resolved source: tile again, never promoted again (agent42 it 4: 6 of 26 points, halos up to 0.68)
   # zoom factor of the components relative to grid_bg: one factor for all iterations, or a list with one factor per
   # iteration (the last entry holds for later iterations), e.g. [1, 1, 1, 3, 3]: the model step of iteration 3 refines
   # the grids, and the detection of iteration 4 runs on the zoomed reconstruction (pixel settings scaled by detect.py)
   zoom: 1
-  zoom_bg: false     # true: the background on the zoomed grid as well (otherwise only the components are refined)
+  zoom_bg: true      # the background on the zoomed grid as well (false: only the components are refined); default true since Nov 10
   # stable boxes (PLAN_reuse.md, part B): a new component that is the same source as an old one keeps the old box,
   # offset, prior and taper (section reuse.{it} of the model file, decisions in reuse/); the pre-fit copies them (part C).
   reuse:
@@ -171,6 +214,14 @@ base_model:
       std_fac: 0     # fixed taper (no prior)
 
 ---
+
+# report after every reconstruction (report/{it}_report.md, also: python -m aim_resolve.report <odir> [it ...]):
+# fit, components, decisions, prior excitations, hints, times; compare: other runs for the chi^2 table and plot
+base_report:
+  compare: []
+  # dirty residual after every reconstruction (files/{it}_res.npz, plots/{it}_res.png; about 1-2 min on the CPU), needed
+  # for base_agent.residual
+  residual: true
 
 base_plot:
   cmap: 'inferno'

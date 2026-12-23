@@ -119,6 +119,53 @@ class TestCopyPlan:
         del old["t0.2[3]"]
         assert copy_plan(new, old, pairs, same | {"o0.3": False})["o0.3"]["action"] == "refit"
 
+    def test_unstable_latents_are_refitted(self):
+        from aim_resolve.reuse import copy_plan
+
+        new = {"o0.3": self.region(0, 20, 0, 20), "t0.3[0]": self.region(10, 14, 10, 14),
+               "t0.3[1]": self.region(50, 54, 50, 54)}
+        old = {"o0.2": self.region(0, 20, 0, 20), "t0.2[0]": self.region(10, 14, 10, 14),
+               "t0.2[1]": self.region(50, 54, 50, 54)}
+        pairs = {"o0.3": "o0.2", "t0.3[0]": "t0.2[0]", "t0.3[1]": "t0.2[1]"}
+        plan = copy_plan(new, old, pairs, dict.fromkeys(pairs, True), unstable={"t0.3[0]": 4200.0})
+        # the unstable tile and its whole overlap group are refitted, the separate tile is copied
+        assert plan["t0.3[0]"]["action"] == plan["o0.3"]["action"] == "refit"
+        assert "posterior" in plan["t0.3[0]"]["reason"]
+        assert plan["t0.3[1]"]["action"] == "copy"
+
+    def test_zoom_step(self):
+        from aim_resolve.reuse import copy_plan
+
+        new = {"o0.3": self.region(0, 20, 0, 20), "t0.3[0]": self.region(10, 14, 10, 14),
+               "t0.3[1]": self.region(50, 54, 50, 54)}
+        old = {"o0.2": self.region(0, 20, 0, 20), "t0.2[0]": self.region(10, 14, 10, 14),
+               "t0.2[1]": self.region(50, 54, 50, 54)}
+        pairs = {"o0.3": "o0.2", "t0.3[0]": "t0.2[0]", "t0.3[1]": "t0.2[1]"}
+        # refined boxes: zoom-fit; a member on the same grid in a zoomed group is still copied
+        plan = copy_plan(new, old, pairs, {"o0.3": "zoom", "t0.3[0]": "same", "t0.3[1]": "zoom"})
+        assert plan["o0.3"]["action"] == plan["t0.3[1]"]["action"] == "zoom"
+        assert plan["t0.3[0]"]["action"] == "copy"
+        # a changed group at a zoom step: refit
+        new["t0.3[2]"] = self.region(5, 8, 5, 8)
+        plan = copy_plan(new, old, pairs, {"o0.3": "zoom", "t0.3[0]": "zoom", "t0.3[1]": "zoom"})
+        assert plan["o0.3"]["action"] == "refit" and plan["t0.3[1]"]["action"] == "zoom"
+
+
+def test_grid_relation():
+    from aim_resolve.model.grid import SignalGrid
+    from aim_resolve.transition import _grid_relation
+
+    fov = [0.02, 0.02]
+    g1 = SignalGrid.build(space=[32, 32], fov=fov, factor=1)
+    g2 = SignalGrid.build(space=[32, 32], fov=fov, factor=2)
+    g3 = SignalGrid.build(space=[32, 32], fov=fov, factor=3)
+    assert _grid_relation(g1, SignalGrid.build(space=[32, 32], fov=fov, factor=1)) == "same"
+    assert _grid_relation(g2, g1) == "zoom" and _grid_relation(g3, g1) == "zoom"
+    assert _grid_relation(g1, g2) is False  # coarser
+    assert _grid_relation(g3, g2) is False  # not a whole factor
+    shifted = SignalGrid.build(space=[32, 32], fov=fov, factor=2, center=[2, 0])
+    assert _grid_relation(shifted, g1) is False  # another box
+
 
 def test_renamed_latents_and_tile_slices():
     from aim_resolve.reuse import renamed_latents, tile_slices

@@ -97,11 +97,10 @@ def main(config, cuda_device, plot_range, gpu_allocator, gpu_preallocate, gpu_me
     skies = list(sky_dct.values())
 
     # Print and plot the data
-    data_dct = {
-        sec: cfg.instantiate_sec(sec) for sec in cfg.sections if sec.startswith("data")
-    }
-    for dk, dv in data_dct.items():
-        print(dv, "\n")
+    # not loaded here: the likelihood loads its own copy, and a second full observation in double precision
+    # (~50 GB for the 961-1503 MHz data) would stay in memory for the whole run
+    for dk in (sec for sec in cfg.sections if sec.startswith("data")):
+        print(dk, cfg.sections[dk], "\n")
         # if isinstance(dv, aim.ImageData):
         #     aim.plot_arrays(dv.val, name=dk, odir=odir, norm="log")
         # elif isinstance(dv, aim.Observation):
@@ -120,19 +119,26 @@ def main(config, cuda_device, plot_range, gpu_allocator, gpu_preallocate, gpu_me
     else:
         dynamic_range = 1e5
 
+    # the callback uses `mon`, the resource monitor of the optimisation (set by `track` below)
     # Define a callback function to plot the sky and its components after each iteration
     def callback(samples, state, *args):
         nit = args[0] if len(args) > 0 else state.nit
+        if mon is not None:
+            mon.event("kl", int(nit))  # time of every KL iteration
         with aim.plot_style(**theme):
             aim.plot_kl_callback(skies, samples, nit, odir, dynamic_range=dynamic_range, **pnl_dct)
 
-    # Run the optimization
-    visible_devices = jax.devices()
+    # Run the optimization, with its resources (wall-clock time, GPU memory and use, RAM) in
+    # {run}/logs/{it}_extend_{mode}.json, it: the iteration of the extension
+    from aim_resolve.monitor import track
 
-    samples, *_ = cfg.optimize_kl(
-        callback=callback,
-        devices=visible_devices if len(visible_devices) > 1 else None,
-    )
+    visible_devices = jax.devices()
+    it = max(int(k.split(".")[1]) for k in cfg.sections if k.startswith("lh."))
+    with track(cfg_dct["odir"], it, f"extend_{cfg_dct.get('mode', 'ext')}") as mon:
+        samples, *_ = cfg.optimize_kl(
+            callback=callback,
+            devices=visible_devices if len(visible_devices) > 1 else None,
+        )
 
 
 if __name__ == "__main__":

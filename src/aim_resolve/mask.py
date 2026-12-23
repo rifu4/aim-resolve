@@ -8,6 +8,19 @@ from .model.map import map_signal
 from .model.util import check_type, to_shape
 
 
+def tile_sizes(tile_size):
+    """Sorted list of the tile sizes (one size or a list; 0 or None: no tiles)."""
+    if not tile_size:
+        return []
+    sizes = list(tile_size) if isinstance(tile_size, list | tuple) else [tile_size]
+    return sorted(int(s) for s in sizes)
+
+
+def tile_class(prefix, tile_size):
+    """Tile size of a tile component from its prefix (``'t1.5'`` -> the second smallest size)."""
+    return tile_sizes(tile_size)[int(prefix.split(".")[0][1:])]
+
+
 def masks_from_maps(
     points_map,
     object_maps,
@@ -18,6 +31,7 @@ def masks_from_maps(
     margin_min=2,
     max_objects=5,
     tile_size=0,
+    tile_pad=0,
 ):
     """Create component masks from point-source and object detection maps.
 
@@ -40,9 +54,14 @@ def masks_from_maps(
         Minimum margin in pixels (before applying *factor*). Default is 2.
     max_objects : int, optional
         Maximum number of individual object masks to include. Default is 5.
-    tile_size : int, optional
-        Tile size threshold. Objects fitting within this size are grouped
-        as tiles. Default is 0.
+    tile_size : int or list of int, optional
+        Tile size(s). Objects fitting within a tile size are grouped as tiles. With several
+        sizes every tile goes to the smallest size it fits into, one tile component per size
+        (keys ``t0.{it}``, ``t1.{it}``, ... in the order of the sorted sizes); sizes without
+        tiles get no key. Default is 0 (no tiles).
+    tile_pad : int, optional
+        Pixels (before applying *factor*) that have to remain between a mask and the edge of
+        its tile: a mask fits a size if it is at most ``size - tile_pad`` wide. Default is 0.
 
     Returns
     -------
@@ -53,7 +72,8 @@ def masks_from_maps(
         freq = [1.0]
     mask_dct = {}
     margin_min *= factor
-    tile_size = to_shape(tile_size, (2,), "int64") * factor
+    sizes = tile_sizes(tile_size)
+    fits = [to_shape(s, (2,), "int64") * factor - tile_pad * factor for s in sizes]
 
     if np.any(points_map == 1):
         ps_coos = np.argwhere(points_map == 1)
@@ -63,7 +83,7 @@ def masks_from_maps(
             ps_maps[i] = add_margin(ps_maps[i], margin_min, round=False)
         mask_dct[f"p0.{it}"] = np.asarray(ps_maps)
 
-    oj_maps, ts_maps = [], []
+    oj_maps, ts_maps = [], [[] for _ in sizes]
     for i in range(object_maps.shape[0]):
         o_map = object_maps[i]
         o_pix = [1 + om.max() - om.min() for om in np.where(o_map == 1)]
@@ -72,8 +92,9 @@ def masks_from_maps(
         o_map = add_margin(o_map, o_mrg, round=False)
 
         o_pix = [1 + om.max() - om.min() for om in np.where(o_map > 0)]
-        if np.all(o_pix <= tile_size):
-            ts_maps.append(o_map)
+        cls = next((c for c, f in enumerate(fits) if np.all(np.asarray(o_pix) <= f)), None)
+        if cls is not None:
+            ts_maps[cls].append(o_map)
         elif len(oj_maps) < max_objects:
             oj_maps.append(o_map)
         else:
@@ -82,9 +103,9 @@ def masks_from_maps(
     for i in range(len(oj_maps)):
         mask_dct[f"o{i}.{it}"] = np.asarray(oj_maps[i])
 
-    if len(ts_maps) > 0:
-        ts_maps = np.concatenate([ti[None] for ti in ts_maps], axis=0)
-        mask_dct[f"t0.{it}"] = np.asarray(ts_maps)
+    for c, maps in enumerate(ts_maps):
+        if maps:
+            mask_dct[f"t{c}.{it}"] = np.asarray(np.concatenate([ti[None] for ti in maps], axis=0))
 
     mask_dct["sum"] = np.sum(
         [np.sum(v, axis=0) if v.ndim == 3 else v for v in mask_dct.values()], axis=0
@@ -215,8 +236,13 @@ def masks_to_boxes(
         if mask_dct[sky_ti.prefix].shape != sky_ti.grid.shape:
             mask_ti = map_signal(sky.grid, sky_ti.grid)(mask_dct[sky_ti.prefix])
             if np.any((mask_ti > 0.0) & (mask_ti < 1.0)) and "sum" in mask_dct:
+                own = np.ceil(map_signal(sky.grid, sky_ti.grid)(mask_dct[sky_ti.prefix]))
                 mask_ti = (2 * mask_dct[sky_ti.prefix] - mask_dct["sum"]).clip(0, 1)
-                mask_ti = np.ceil(map_signal(sky.grid, sky_ti.grid)(mask_ti))
+                mask_ti = np.asarray(np.ceil(map_signal(sky.grid, sky_ti.grid)(mask_ti)))
+                # a tile inside another mask (nested in an object) has no pixels of its own: keep its full mask
+                empty = ~mask_ti.reshape(mask_ti.shape[0], -1).any(axis=1)
+                if empty.any():
+                    mask_ti = np.where(empty.reshape((-1,) + (1,) * (mask_ti.ndim - 1)), np.asarray(own), mask_ti)
             mask_box[sky_ti.prefix] = np.asarray(mask_ti.astype(bool))
 
     return mask_box

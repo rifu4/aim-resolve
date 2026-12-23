@@ -121,6 +121,9 @@ def main(base, config, cuda_device, plot_range, gpu_allocator, gpu_preallocate, 
         vmin, vmax = aim.dynamic_limits(d_val, dynamic_range)
         with aim.plot_style(**theme):
             aim.plot_panels([dict(arrays=[d_val], vmin=vmin, vmax=vmax)], name=f"{dk}.png", odir=odir, step=dk, **pnl_dct)
+    # the likelihood loads its own copy of the data: free this one (a full observation in double precision is
+    # ~50 GB for the 961-1503 MHz data)
+    data_dct = dv = d_val = None
 
     # import nifty.re as jft
     # jft.check_model(sky_models[-1], sky_models[-1].init(jax.random.PRNGKey(4)))

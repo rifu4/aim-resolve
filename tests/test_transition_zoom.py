@@ -17,6 +17,7 @@ from aim_resolve.transition import (
     component_own,
     log_map_fit,
     own_kl_fit,
+    own_target,
     own_to_new,
     start_level,
     transition_zoom,
@@ -216,6 +217,18 @@ KL_SHORT = dict(
 
 
 class TestOwnKLFit:
+    def test_early_stop_ends_the_fit_once_the_image_settles(self, capsys):
+        sm = SignalModel.build(grid=dict(space=[16, 16], fov=[0.01, 0.01]), params=UBIK, prefix="bg", offset=8.0)
+        target = np.asarray(sm(Vector(sm.init(jax.random.PRNGKey(31)))))
+        # any change counts as settled: stop at min_iterations; without the rule all iterations run
+        opt = dict(KL_SHORT, n_total_iterations=8, early_stop=dict(rel_change=10.0, min_iterations=3, patience=1))
+        own_kl_fit(jax.random.PRNGKey(32), sm, target, opt)
+        out = capsys.readouterr().out
+        assert "KL 3, image change" in out and "-> stop" in out and "KL 4," not in out
+        own_kl_fit(jax.random.PRNGKey(32), sm, target, dict(opt, early_stop=dict(rel_change=0.0)))
+        out = capsys.readouterr().out
+        assert "KL 8, image change" in out and "-> stop" not in out
+
     def test_faint_tile_is_weighted_like_a_bright_one(self):
         """Per-copy noise: a tile 1e4 times fainter than the other is fitted as well."""
         _, new = _sky(1, OLD_SF, "4"), _sky(2, UBIK, "5")
@@ -262,6 +275,31 @@ class TestOwnKLFit:
                 # the shape is the check and the flux only within a factor of 2
                 assert t.size == 1 or _log_corr(t, f) > 0.9, c_new.prefix
                 assert 0.5 < f.sum() / t.sum() < 2.0, c_new.prefix
+
+
+class TestOwnTarget:
+    @pytest.mark.parametrize("zoom", [1, 2])
+    def test_tile_cutouts_are_the_own_space(self, zoom):
+        t = _sky(zoom, UBIK, "5").tiles[0]
+        x = t.init(jax.random.PRNGKey(30))
+        own = np.asarray(t(x, map=False))
+        np.testing.assert_allclose(own_target(t, np.asarray(t(x))), own, rtol=1e-10, atol=1e-12 * own.max())
+
+    def test_signal_unchanged_points_rejected(self):
+        _, new = _sky(1, OLD_SF, "4"), _sky(2, UBIK, "5")
+        img = np.arange(64 * 64, dtype=float).reshape(64, 64)
+        np.testing.assert_array_equal(own_target(new.background, img), img)
+        with pytest.raises(TypeError):
+            own_target(new.points[0], img)
+
+    def test_signal_component_starts_at_its_flux(self):
+        """A component with a large dynamic range: the mean-of-log offset starts it far below its
+        flux; ``start_level`` brings the start flux to the target."""
+        sm = SignalModel.build(grid=dict(space=[32, 32], fov=[0.02, 0.02]), params=UBIK, prefix="o0", offset=8.0,
+                               gaussian=GAUSS)
+        target = np.array(sm(sm.init(jax.random.PRNGKey(31)))) * 50.0
+        pos = start_level(jax.random.PRNGKey(32), sm, own_target(sm, target))
+        np.testing.assert_allclose(np.asarray(sm(pos)).sum(), target.sum(), rtol=1e-6)
 
 
 class TestStartLevel:
@@ -315,3 +353,70 @@ class TestOwnKLStartHelp:
             fitted = np.asarray(component_own(c_new, res.pos))
             for t, f in zip(target.reshape(-1, *target.shape[-2:]), fitted.reshape(-1, *fitted.shape[-2:]), strict=True):
                 assert 1 / 3 < f.sum() / t.sum() < 3, c_new.prefix  # short schedule: nothing lost
+
+
+class TestSpectralZoom:
+    """Spectral zoom: the excitations of background and tiles are mapped mode by mode (same parametrization)."""
+
+    def test_band_limited_zoom_keeps_a_smooth_field(self):
+        from aim_resolve.transition import band_limited_zoom
+
+        x = np.arange(32)
+        g = np.sin(2 * np.pi * 3 * (x[:, None] + 0.5) / 32) * np.cos(2 * np.pi * 2 * (x[None, :] + 0.5) / 32)
+        up = band_limited_zoom(g, 2)
+        xn = (np.arange(64) + 0.5) / 2
+        exact = np.sin(2 * np.pi * 3 * xn[:, None] / 32) * np.cos(2 * np.pi * 2 * xn[None, :] / 32)
+        np.testing.assert_allclose(up, exact, atol=1e-10)
+
+    def test_old_field_is_reproduced_without_blocks(self):
+        from aim_resolve.transition import _field_part, band_limited_zoom, spectral_zoom, spectral_zoom_applies
+
+        old, new = _sky(1, OLD_SF, "4"), _sky(2, OLD_SF, "5")
+        x_old = {k: np.asarray(v) for k, v in dict(old.init(jax.random.PRNGKey(11))).items()}
+        for c_old, c_new in ((old.background, new.background), (old.tiles[0], new.tiles[0])):
+            assert spectral_zoom_applies(c_old, c_new)
+            xo = {k: v for k, v in x_old.items() if k.startswith(c_old.prefix + " ")}
+            xn = spectral_zoom(c_old, c_new, xo, rolloff=0.0)
+            fo, fn = _field_part(c_old), _field_part(c_new)
+            xi_o = next(k for k in xo if k.endswith(" xi"))
+            xi_n = c_new.prefix + xi_o[len(c_old.prefix):]
+            shp_o, shp_n = xo[xi_o].shape, xn[xi_n].shape
+            go = np.asarray(fo.log_model(xo)).reshape(shp_o) - np.asarray(fo.log_model({**xo, xi_o: 0 * xo[xi_o]})).reshape(shp_o)
+            gn = np.asarray(fn.log_model(xn)).reshape(shp_n) - np.asarray(fn.log_model({**xn, xi_n: 0 * xn[xi_n]})).reshape(shp_n)
+            np.testing.assert_allclose(gn, band_limited_zoom(go, 2), atol=1e-8 * np.abs(go).max())
+            # the old pixel averages are nearly kept (a band-limited field; the random toy field is rougher than real data)
+            means = gn.reshape(shp_n[:-2] + (shp_o[-2], 2, shp_o[-1], 2)).mean(axis=(-3, -1))
+            assert np.sqrt(np.mean((means - go) ** 2)) < 0.1 * go.std()
+
+    def test_transition_uses_it_by_default_and_falls_back_otherwise(self, capsys):
+        old, new = _sky(1, OLD_SF, "4"), _sky(2, OLD_SF, "5")
+        samples = MySamples(pos=old.init(jax.random.PRNGKey(12)), samples=None, keys=None)
+        res, _ = transition_zoom(
+            jax.random.PRNGKey(13), samples, 1,
+            lh_old=dict(sky_model=old, noise_model=None), lh_new=dict(sky_model=new, noise_model=None),
+            opt_dct=None, fit="log_map", log_map=dict(maxiter=5),
+        )
+        out = capsys.readouterr().out
+        assert "spectral zoom of bg.5" in out and "spectral zoom of t0.5" in out
+        assert "log-space MAP fit of p0.5" in out  # point sources keep the fit
+        assert set(dict(res.pos.tree)) >= {k for k in dict(new.init(jax.random.PRNGKey(0)))}
+        # a latent of the same name with a different meaning (zeromode: a zero-mode scale in OLD_SF, a mean level in
+        # UBIK): no spectral zoom, the transition falls back to the fit
+        from aim_resolve.transition import spectral_zoom
+
+        new2 = _sky(2, UBIK, "5")
+        xo = {k: np.asarray(v) for k, v in dict(samples.pos).items() if k.startswith("bg.4 ")}
+        assert spectral_zoom(old.background, new2.background, xo) is None
+
+
+def test_point_cutouts_group_the_sub_points_of_a_zoomed_source():
+    """At zoom 2 every point source is 2 x 2 sub-points: the panels show one cutout per source, not per sub-point."""
+    from aim_resolve.plot.panels import _point_pixels, _source_pixels
+
+    new = _sky(2, OLD_SF, "5")
+    pm = new.points[0]
+    pix, src = _point_pixels(pm, new.grid), _source_pixels(pm, new.grid)
+    assert len(pix) == 8 and len(src) == 2
+    assert np.abs(pix.reshape(2, 4, 2) - src[:, None]).max() <= 1
+    old = _sky(1, OLD_SF, "4")  # no zoom: one cutout per point as before
+    np.testing.assert_array_equal(_source_pixels(old.points[0], old.grid), _point_pixels(old.points[0], old.grid))

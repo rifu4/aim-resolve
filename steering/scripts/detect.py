@@ -21,7 +21,7 @@ from aim_resolve import (
 )
 
 # pixel sizes of the agent settings (with the defaults of agent_detect) and the size of the rendered views
-AGENT_PIXEL_KEYS = {"merge_dist": 5.0, "pair_dist": 40.0, "compact_box": 8, "snap_radius": 3}
+AGENT_PIXEL_KEYS = {"merge_dist": 5.0, "pair_dist": 40.0, "compact_box": 8, "snap_radius": 3, "obj_bridge": 0}
 MAX_VIEW_PX = 1536
 
 
@@ -38,8 +38,79 @@ def scale_agent_settings(agent_dct, zoom):
         val = agent_dct.get(key, default)
         agent_dct[key] = type(default)(round(val * zoom)) if isinstance(default, int) else float(val) * zoom
     agent_dct["view_px"] = min(MAX_VIEW_PX, int(agent_dct.get("view_px", 768)) * zoom)
+    agent_dct["point_px"] = int(zoom)  # a point source is one base pixel: zoom x zoom pixels of the reconstruction
     print(f"agent settings scaled by the zoom {zoom}:", {k: agent_dct[k] for k in (*AGENT_PIXEL_KEYS, "view_px")})
     return agent_dct
+
+
+def two_phase(rec, opt_pkl, odir, adir, it, agent_dct, base_shape):
+    """Detection over several iterations (base_agent.history, PLAN_agent_detection.md).
+
+    Phase 1: the task is exported and the agent writes the blind submission {it}_submission_blind.json.
+    Comparison: the blind decisions are compared with all previous iterations; without disagreements the
+    blind submission becomes the final one, otherwise agent/{it}_task/diff.md is written (phase 2).
+    Phase 2: the agent writes the final submission {it}_submission.json.
+
+    Returns True once the final submission exists, False while a phase waits for the agent.
+    """
+    from aim_resolve.agent_detect import check_submission, task_candidates
+    from aim_resolve.detect_history import compare_with_history
+
+    task_dir = f"{adir}/{it}_task"
+    sub_file = f"{adir}/{it}_submission.json"
+    blind_file = f"{adir}/{it}_submission_blind.json"
+    if os.path.exists(sub_file):
+        return True
+    if not os.path.exists(blind_file):
+        manual_detect(rec, task_dir, blind_file, rec_path=os.path.abspath(opt_pkl), **agent_dct)
+        print(f"detection task (phase 1, blind) written to {task_dir}/task.md")
+        print(f"write the blind submission to {blind_file} and run the detect step again")
+        return False
+
+    with open(blind_file) as f:
+        blind = json.load(f)
+    img, cands = task_candidates(rec, **agent_dct)
+    check_submission(blind, cands)
+    zoom = int(round(img.shp[0] / base_shape[0]))
+
+    def contrast_at(p, r=3.0):
+        """Largest contrast within r base pixels of a base position (positions of other zooms are approximate)."""
+        lo = [int(np.clip(np.floor((v - r) * zoom), 0, n - 1)) for v, n in zip(p, img.shp, strict=True)]
+        hi = [int(np.clip(np.ceil((v + r) * zoom), 1, n)) for v, n in zip(p, img.shp, strict=True)]
+        return float(np.max(img.contrast[lo[0] : max(hi[0], lo[0] + 1), lo[1] : max(hi[1], lo[1] + 1)]))
+
+    diffs = compare_with_history(
+        odir, int(it), rec, blind, cands, base_shape, contrast_at, agent_dct.get("n_orders", 5)
+    )
+    if not diffs:
+        print("no disagreements with the previous iterations: the blind submission is the final one")
+        with open(sub_file, "w") as f:
+            json.dump(dict(blind, changes=[]), f, indent=1)
+        return True
+    print(f"{len(diffs)} disagreement(s) with the previous iterations (phase 2): see {task_dir}/diff.md")
+    print(f"write the final submission to {sub_file} and run the detect step again")
+    return False
+
+
+def history_log(log, adir, odir, it):
+    """Both phases in the agent log, warnings for undecided disagreements, one line in agent/history.json."""
+    from aim_resolve.detect_history import check_changes, log_history
+
+    final = log["submission"]
+    diff_file = f"{adir}/{it}_task/diff.json"
+    blind_file = f"{adir}/{it}_submission_blind.json"
+    diffs = []
+    if os.path.exists(diff_file) and os.path.getmtime(diff_file) >= os.path.getmtime(blind_file):
+        with open(diff_file) as f:
+            diffs = json.load(f)["disagreements"]
+    if os.path.exists(blind_file):
+        with open(blind_file) as f:
+            log["submission_blind"] = json.load(f)
+    log["disagreements"] = diffs
+    for w in check_changes(final, diffs):
+        print("warning:", w)
+    print("history:", log_history(odir, it, diffs, final))
+    return log
 
 
 def main():
@@ -65,6 +136,15 @@ def main():
     # (a 3x zoomed reconstruction has 3x more pixels per source), so one config works at any resolution
     zoom = int(np.max(np.atleast_1d(rec.grid.factor)))
     agent_dct = scale_agent_settings(base_dct.get("base_agent", {}), zoom)
+    # detection over several iterations: blind decision, then comparison with the history (manual mode)
+    history = bool(agent_dct.pop("history", False))
+    # residual candidates (base_agent.residual): the residual of the reconstruction the detection runs on
+    if agent_dct.pop("residual", False):
+        res_file = f"{odir}/files/{int(it) - 1}_res.npz"
+        if os.path.exists(res_file):
+            agent_dct["residual"] = os.path.abspath(res_file)
+        else:
+            print(f"base_agent.residual: no residual {res_file}, detection without residual candidates")
 
     # task, submission and log of the agent detection go to {odir}/agent
     adir = f"{odir}/agent"
@@ -73,6 +153,8 @@ def main():
 
     if method == "agent":
         # detect point sources and objects with the Claude agent and save its transcript
+        if history:
+            print("base_agent.history is only implemented for the manual mode (run_with_claude.sh): one phase")
         ps_map, cl_map, log = agent_detect(rec, **agent_dct)
         with open(f"{adir}/{it}_agent.json", "w") as f:
             json.dump(log, f, indent=1)
@@ -82,6 +164,10 @@ def main():
         # the submission is missing, otherwise build the maps from it
         task_dir = f"{adir}/{it}_task"
         sub_file = f"{adir}/{it}_submission.json"
+        if history:
+            base_shape = tuple(int(s) for s in base_dct["grid_bg"]["space"])
+            if not two_phase(rec, opt_pkl, odir, adir, it, agent_dct, base_shape):
+                sys.exit(1)
         res = manual_detect(
             rec, task_dir, sub_file, rec_path=os.path.abspath(opt_pkl), **agent_dct
         )
@@ -90,6 +176,8 @@ def main():
             print(f"write the submission to {sub_file} and run the detect step again")
             sys.exit(1)
         ps_map, cl_map, log = res
+        if history:
+            log = history_log(log, adir, odir, it)
         with open(f"{adir}/{it}_agent.json", "w") as f:
             json.dump(log, f, indent=1)
 
@@ -154,8 +242,15 @@ def main():
         )
 
     # save the detected point sources and clustered objects
-    np.savez(f"{odir}/files/{it}_det", ps_map=ps_map, cl_map=cl_map)
+    # positions of the sources found only in the residual (pixel indices of this grid): the model step starts them
+    # at their flux in the residual, the pre-fit leaves them at the prior median
+    res_pos = np.asarray(log.get("residual_positions", []) if method in ("agent", "manual") else [], dtype="int64")
+    np.savez(f"{odir}/files/{it}_det", ps_map=ps_map, cl_map=cl_map, res_pos=res_pos.reshape(-1, 2))
 
 
 if __name__ == "__main__":
-    main()
+    from aim_resolve.monitor import track_step
+
+    # wall-clock time, peak GPU memory, GPU use and peak RAM of the step (logs/{it}_detect.json)
+    with track_step(sys.argv, "detect"):
+        main()

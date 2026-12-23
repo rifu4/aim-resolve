@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib import patheffects
+from matplotlib.collections import LineCollection
 from matplotlib.colors import ListedColormap, LogNorm, Normalize
 from matplotlib.patches import Circle, Rectangle
 
@@ -76,6 +77,44 @@ def _halo(linewidth):
         patheffects.Stroke(linewidth=linewidth + 2 * _HALO["width"], foreground=_HALO["color"]),
         patheffects.Normal(),
     ]
+
+
+def _block_grid(figure, n, n_cols, sub, x0, y0, fig_width, fig_h, lw=0.5, lw_inner=0.3):
+    """Lines of a sub-grid of ``n`` touching panels of size ``sub`` (inches, y from the top).
+
+    The inner lines run through the whole block, so they meet exactly at the corners of four panels;
+    the outer frame follows the step of an incomplete last row. All halos are drawn below all lines,
+    so crossing lines do not cut each other.
+    """
+    full, rem = divmod(n, n_cols)
+    rows = full + (rem > 0)
+    w, h = min(n, n_cols) * sub, rows * sub
+
+    def per_row(r):  # panels in row r
+        return n_cols if r < full else rem
+
+    def per_col(c):  # panels in column c
+        return full + (c < rem)
+
+    inner = [[(0, r * sub), (per_row(r) * sub, r * sub)] for r in range(1, rows)]
+    inner += [[(c * sub, 0), (c * sub, per_col(c) * sub)] for c in range(1, min(n, n_cols))]
+    if rem and full:  # step at the end of the incomplete last row
+        outer = [(0, 0), (w, 0), (w, full * sub), (rem * sub, full * sub), (rem * sub, h), (0, h), (0, 0)]
+    else:
+        outer = [(0, 0), (w, 0), (w, h), (0, h), (0, 0)]
+
+    def to_fig(pts):
+        return [((x0 + px) / fig_width, 1 - (y0 + py) / fig_h) for px, py in pts]
+
+    color = plt.rcParams["axes.edgecolor"]
+    kw = dict(transform=figure.transFigure, capstyle="projecting", joinstyle="miter")
+    segs = [to_fig(seg) for seg in inner]
+    if _HALO["color"] is not None:
+        halo = 2 * _HALO["width"]
+        figure.add_artist(LineCollection(segs, colors=_HALO["color"], linewidths=lw_inner + halo, zorder=5, **kw))
+        figure.add_artist(LineCollection([to_fig(outer)], colors=_HALO["color"], linewidths=lw + halo, zorder=5, **kw))
+    figure.add_artist(LineCollection(segs, colors=color, linewidths=lw_inner, zorder=6, **kw))
+    figure.add_artist(LineCollection([to_fig(outer)], colors=color, linewidths=lw, zorder=6, **kw))
 
 
 def dynamic_limits(reference, dynamic_range=1e4, vmin=None, vmax=None):
@@ -316,6 +355,7 @@ def plot_panels(
         cmap.set_bad(row.get("bad_color", "black"))
 
         def draw(arr, overlay, x, y, w, h, lw=0.5):
+            """Image panel; ``lw=None`` draws no frame (the sub-grids draw their lines at once)."""
             ax = add_axes(x, y, w, h)
             data = arr.clip(vmin, None) if norm == "log" else arr  # noqa: B023
             img = ax.imshow(data.T, cmap=cmap, norm=color_norm, origin="lower", interpolation="nearest")  # noqa: B023
@@ -324,6 +364,9 @@ def plot_panels(
             ax.set_xticks([])
             ax.set_yticks([])
             for spine in ax.spines.values():
+                if lw is None:
+                    spine.set_visible(False)
+                    continue
                 spine.set_linewidth(lw)
                 spine.set_path_effects(_halo(lw))
             return ax, img
@@ -346,14 +389,15 @@ def plot_panels(
                 # sub-grid of small panels (tiles, point sources), centered vertically in the panel
                 if not arr:
                     continue
+                # the small panels touch: one thin line between neighbours, one normal frame around the block
                 s_cols, s_rows = rows_and_cols(len(arr))
-                s_gap = 0.25 * gap
-                sub = (panel - (s_cols - 1) * s_gap) / s_cols
-                y0 += 0.5 * (panel - s_rows * sub - (s_rows - 1) * s_gap)
+                sub = panel / s_cols
+                y0 += 0.5 * (panel - s_rows * sub)
                 subs = overlays[k] or [None] * len(arr)
                 for j, (a, ov) in enumerate(zip(arr, subs, strict=True)):
-                    x, y = x0 + (j % s_cols) * (sub + s_gap), y0 + (j // s_cols) * (sub + s_gap)
-                    _, img = draw(a, ov, x, y, sub, sub, lw=0.3)
+                    x, y = x0 + (j % s_cols) * sub, y0 + (j // s_cols) * sub
+                    _, img = draw(a, ov, x, y, sub, sub, lw=None)
+                _block_grid(figure, len(arr), s_cols, sub, x0, y0, fig_width, fig_h)
                 label(labels[k], x=x0 + 0.03 * panel, y=y0 + 0.03 * panel)
             else:
                 ax, img = draw(arr, overlays[k], x0, y0, panel, panel)
@@ -487,6 +531,24 @@ def _point_pixels(model, grid=None):
     return np.round((coos - lims0) * np.asarray(grid.fac, dtype="float64") - 0.5).astype(int)
 
 
+def _source_pixels(model, grid=None):
+    """One pixel per point source for the cutouts: on a refined point grid (zoom z) every source of the coarser grid
+    is z x z sub-points, consecutive in the point list (``PointGrid.refine``); they are drawn in one cutout centred on
+    their mean position instead of one cutout per sub-point. Without a whole number of groups: grouped by the coarse
+    pixel the sub-points lie in."""
+    pix = _point_pixels(model, grid)
+    z = int(np.max(np.atleast_1d(getattr(model.points.grid, "factor", 1))))
+    if z <= 1 or len(pix) < z * z:
+        return pix
+    if len(pix) % (z * z) == 0:
+        groups = pix.reshape(-1, z * z, 2)
+        return np.round(groups.mean(axis=1)).astype(int)
+    keys = {}
+    for p in pix:
+        keys.setdefault(tuple(p // z), []).append(p)
+    return np.array([np.round(np.mean(v, axis=0)).astype(int) for v in keys.values()])
+
+
 def _cutouts(image, pixels, size):
     """Square cutouts of ``size`` pixels of an image, centered on the given pixels (NaN outside)."""
     h = size // 2
@@ -514,7 +576,7 @@ def _panel_image(model, samples, sky_image=None, point_cutout=32, positions=None
         return list(tiles)
     if isinstance(model, PointModel):
         image = sky_image if sky_image is not None else _model_mean(model, samples)
-        return _cutouts(image, _point_pixels(positions or model, grid), point_cutout)
+        return _cutouts(image, _source_pixels(positions or model, grid), point_cutout)
     return _model_mean(model, samples)
 
 

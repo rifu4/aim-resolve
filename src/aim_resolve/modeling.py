@@ -49,6 +49,7 @@ def model_points(
     grid,
     freq,
     rec_sub,
+    levels=None,
 ):
     """Create a point-source model configuration dictionary.
 
@@ -67,6 +68,10 @@ def model_points(
         List of frequencies.
     rec_sub : np.ndarray
         Background-subtracted reconstruction for offset calculation.
+    levels : list of float or None, optional
+        Local level under each point source (in the order of ``np.argwhere(ps_map == 1)``), e.g. the
+        emission of the object an embedded point sits on: the offset is the log of the flux above it
+        within the point's mask. None (default) or 0: the flux above the background.
 
     Returns
     -------
@@ -97,6 +102,16 @@ def model_points(
         ),
         offset=get_offset("point", rec_sub, ps_masks, freq),
     )
+    if levels is not None and np.any(np.asarray(levels) > 0):
+        rec2d = np.asarray(remove_freq_axis(np.asarray(rec_sub), freq), dtype="float64")
+        masks = np.asarray(remove_freq_axis(np.asarray(ps_masks), freq), dtype=bool).reshape((-1,) + rec2d.shape[-2:])
+        ofs = [float(v) for v in np.atleast_1d(ps_dct["offset"])]  # plain floats for the yaml file
+        for k, (m, lv) in enumerate(zip(masks, levels, strict=True)):
+            if lv and lv > 0:
+                excess = np.clip(rec2d - lv, 0, None)[m].sum()
+                ofs[k] = round(float(np.log(max(excess, 1e-30))), 1)
+        ps_dct["offset"] = ofs
+        print("point offsets above the local level:", ofs)
     return ps_dct
 
 

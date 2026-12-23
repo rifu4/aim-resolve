@@ -19,9 +19,28 @@ import json
 import numpy as np
 from matplotlib.colors import LogNorm, Normalize
 from matplotlib.figure import Figure
-from scipy.ndimage import label, maximum_filter, median_filter
+from scipy.ndimage import binary_dilation, label, maximum_filter, median_filter
 
-SYSTEM_PROMPT = """\
+EMBEDDED_RULE = """\
+- Embedded compact sources: a compact candidate that lies on the emission of \
+an extended object you boxed (inside the object's outline, not merely inside \
+its box) is an embedded source if it is point-like (a sharp peak of one to a \
+few pixels) and clearly stands out from the object's emission around it. A \
+source inside the box but away from the object's emission is a normal compact \
+source (compact_ids), not an embedded one. Its \
+contrast is low only because it is measured against the object, so use the \
+local contrast instead (the peak against the median of a ring just around \
+it, `local` in the candidate list): a point on a smooth lobe has a high local \
+contrast, a resolved knot within a jet or filament a low one. Separate as \
+embedded: unrelated sources on top of a lobe, unresolved cores, and point-like \
+sources next to hotspots or knots that are clearly distinct from them. Keep \
+with the object: hotspots and knots that are resolved parts of the jet or lobe \
+structure. Submit embedded candidates as embedded_ids (not as compact_ids) and \
+embedded sources missing from the list as extra_embedded; they become point \
+sources on top of the object, which keeps its full box.
+"""
+
+_PROMPT = """\
 You are an expert in radio astronomy helping to build a sky model for an \
 iterative Bayesian (NIFTy) image reconstruction.
 
@@ -39,13 +58,23 @@ a box is lost to the background model.
 of compact candidates (local maxima that stand out from their surroundings by \
 at least the given contrast). Review them and accept every candidate that is \
 a real source; reject candidates that are part of an extended object you \
-boxed, sit on the edge of an extended object, or are peaks of reconstruction \
-artefacts. Being complete matters: also faint compact sources should be \
-included. If you see a compact source that is not in the list, add its \
-position as an extra compact source. You do not have to decide whether a \
-compact source is a point source or slightly extended; this is determined \
-automatically from its pixels.
-- Double-lobed radio galaxies: radio galaxies often appear as two lobes on \
+boxed{EMB_EXCEPT}, sit on the edge of an \
+extended object, or are peaks of reconstruction artefacts. Being complete matters: also faint compact sources should be \
+included. A compact source is sharp: a well-defined peak of one to a few \
+pixels that clearly stands out from its immediate surroundings. Diffuse, \
+blobby patches without such a peak are not compact sources; they belong to \
+the background. If you see a sharp compact source that is not in the list, \
+add its position as an extra compact source, but only if its peak stands out \
+from its surroundings by at least a factor of about 4; never add diffuse \
+blobs. You do not have to decide whether a compact source is a point source \
+or slightly extended; this is determined automatically from its pixels.
+- Position in the field: the reconstruction is most reliable in the inner \
+part of the field (roughly within 70 % of the distance from the centre to the \
+edge). Be complete there: accept sharp sources even if they are faint or \
+close to a bright extended object. Towards the edge of the field, accept only \
+sources that are sharp and clearly brighter than their surroundings; the \
+blobby structures there are background and should not be boxed or added.
+{EMB_RULE}- Double-lobed radio galaxies: radio galaxies often appear as two lobes on \
 opposite sides of a (sometimes faint or invisible) core. Two or more compact \
 sources close to each other, of similar brightness, elongated towards or \
 pointing at a common centre, or connected by a thin bridge or jet, are the \
@@ -65,7 +94,11 @@ Guidelines:
 smooth large-scale emission at the floor of the dynamic range is the \
 background and is modelled separately; do not box it.
 - Reconstruction artefacts such as ripples, stripes or concentric ring \
-patterns around bright sources are not sources.
+patterns around bright sources are not sources. But a peak counts as such an \
+artefact only if it is part of a visible ring or stripe pattern: elongated \
+along the ring or stripe, with similar peaks at regular spacing next to it. A \
+compact, round peak that clearly stands out from the ripples around it is a \
+source, also close to a bright galaxy.
 - Use the tools to zoom into regions before you decide. Zoomed views mark the \
 compact candidates with circles and their ids. Review the compact candidates \
 in batches of up to 40 with view_candidates (one small zoom per candidate) \
@@ -75,6 +108,16 @@ limits are inclusive-exclusive: [i0, i1) x [j0, j1).
 - When you are done, call submit_detection exactly once with your final \
 answer.
 """
+
+
+def system_prompt(embedded=False):
+    """Instructions of the agent; ``embedded``: with the rule for compact sources embedded in objects."""
+    return _PROMPT.replace("{EMB_EXCEPT}", " (unless they are embedded sources, see below)" if embedded else "").replace(
+        "{EMB_RULE}", EMBEDDED_RULE if embedded else ""
+    )
+
+
+SYSTEM_PROMPT = system_prompt()
 
 TOOLS = [
     {
@@ -200,6 +243,19 @@ TOOLS = [
                     },
                 },
                 "compact_ids": {"type": "array", "items": {"type": "integer"}},
+                "embedded_ids": {"type": "array", "items": {"type": "integer"}},
+                "extra_embedded": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "i": {"type": "integer"},
+                            "j": {"type": "integer"},
+                        },
+                        "required": ["i", "j"],
+                        "additionalProperties": False,
+                    },
+                },
                 "extra_compact": {
                     "type": "array",
                     "items": {
@@ -213,11 +269,32 @@ TOOLS = [
                     },
                 },
             },
-            "required": ["objects", "groups", "compact_ids", "extra_compact"],
+            "required": ["objects", "groups", "compact_ids", "extra_compact", "embedded_ids", "extra_embedded"],
             "additionalProperties": False,
         },
     },
 ]
+
+
+EMBEDDED_FIELDS = ("embedded_ids", "extra_embedded")
+
+
+def submit_tool(embedded=False):
+    """The submit_detection tool, with the fields of embedded sources only if ``embedded``."""
+    import copy
+
+    tool = copy.deepcopy(TOOLS[-1])
+    if embedded:
+        tool["description"] = tool["description"].replace(
+            "and positions of extra compact sources missing from the candidate list.",
+            "positions of extra compact sources missing from the candidate list, and the embedded compact "
+            "sources on top of extended objects (candidate ids and extra positions).")
+    else:
+        schema = tool["input_schema"]
+        for key in EMBEDDED_FIELDS:
+            schema["properties"].pop(key)
+        schema["required"] = [k for k in schema["required"] if k not in EMBEDDED_FIELDS]
+    return tool
 
 
 class _Image:
@@ -233,6 +310,8 @@ class _Image:
         self.contrast_size = contrast_size
         self._contrast = None
         self.candidates = []
+        self.res_z = None  # residual / local sigma (residual candidates, residual views)
+        self.dipoles = []
 
     @property
     def contrast(self):
@@ -256,7 +335,13 @@ class _Image:
         """Render a region as a PNG with index axes, returned base64-encoded."""
         i0, i1, j0, j1 = self.clip_box(i0, i1, j0, j1)
         sub = self.val[i0:i1, j0:j1]
-        if scale == "log":
+        cmap = "inferno"
+        if scale == "residual":
+            if self.res_z is None:
+                raise ValueError("no residual: pass --residual FILE")
+            sub, cmap = np.clip(self.res_z[i0:i1, j0:j1], -10, 10), "RdBu_r"
+            norm = Normalize(vmin=-10, vmax=10)
+        elif scale == "log":
             vmax = max(float(sub.max()), self.floor * 10)
             norm = LogNorm(vmin=self.floor, vmax=vmax, clip=True)
             sub = np.clip(sub, self.floor, None)
@@ -269,29 +354,30 @@ class _Image:
         im = ax.imshow(
             sub,
             origin="lower",
-            cmap="inferno",
+            cmap=cmap,
             norm=norm,
             extent=(j0 - 0.5, j1 - 0.5, i0 - 0.5, i1 - 0.5),
             interpolation="nearest",
         )
+        mark = "black" if scale == "residual" else "cyan"
 
         # mark the compact candidates, with ids in zoomed views
         cands = [c for c in self.candidates if i0 <= c["i"] < i1 and j0 <= c["j"] < j1]
         if cands:
             ii, jj = np.array([[c["i"], c["j"]] for c in cands]).T
-            ax.scatter(jj, ii, s=60, facecolors="none", edgecolors="cyan", linewidths=0.8)
+            ax.scatter(jj, ii, s=60, facecolors="none", edgecolors=mark, linewidths=0.8)
             if max(i1 - i0, j1 - j0) <= 256:
                 for c in cands:
                     ax.annotate(
                         str(c["id"]), (c["j"], c["i"]), xytext=(4, 4),
-                        textcoords="offset points", color="cyan", fontsize=8,
+                        textcoords="offset points", color=mark, fontsize=8,
                     )
 
         ax.set_xlim(j0 - 0.5, j1 - 0.5)
         ax.set_ylim(i0 - 0.5, i1 - 0.5)
         ax.set_xlabel("j (axis 1)")
         ax.set_ylabel("i (axis 0)")
-        ax.set_title(f"i [{i0}, {i1}), j [{j0}, {j1}), {scale} scale")
+        ax.set_title(f"i [{i0}, {i1}), j [{j0}, {j1}), " + ("residual / local sigma" if scale == "residual" else f"{scale} scale"))
         ax.grid(color="white", alpha=0.25, linewidth=0.5)
         fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
         fig.tight_layout()
@@ -306,13 +392,25 @@ class _Image:
         cands = [by_id[k] for k in ids if k in by_id]
         if not cands:
             raise ValueError(f"no known candidate ids in {list(ids)}")
-        rows = -(-len(cands) // cols)
+        # a residual candidate gets a second panel with the residual next to the sky
+        panels = [(c, "sky") for c in cands]
+        if self.res_z is not None:
+            panels = [p for c in cands for p in ([(c, "sky"), (c, "res")] if c.get("residual") else [(c, "sky")])]
+        rows = -(-len(panels) // cols)
         fig = Figure(figsize=(2.0 * cols, 2.1 * rows), dpi=90)
         axs = np.atleast_1d(fig.subplots(rows, cols)).ravel()
         for ax in axs:
             ax.set_axis_off()
-        for ax, c in zip(axs, cands, strict=False):  # the last row may have empty panels
+        for ax, (c, kind) in zip(axs, panels, strict=False):  # the last row may have empty panels
             i0, i1, j0, j1 = self.clip_box(c["i"] - half, c["i"] + half, c["j"] - half, c["j"] + half)
+            if kind == "res":
+                ax.imshow(np.clip(self.res_z[i0:i1, j0:j1], -10, 10), origin="lower", cmap="RdBu_r", vmin=-10, vmax=10,
+                          extent=(j0 - 0.5, j1 - 0.5, i0 - 0.5, i1 - 0.5), interpolation="nearest")
+                ax.scatter(c["j"], c["i"], s=160, facecolors="none", edgecolors="black", linewidths=0.6)
+                ax.set_xlim(j0 - 0.5, j1 - 0.5)
+                ax.set_ylim(i0 - 0.5, i1 - 0.5)
+                ax.set_title(f"#{c['id']} residual {c.get('sigma', 0):.0f} sigma", fontsize=7)
+                continue
             sub = np.clip(self.val[i0:i1, j0:j1], self.floor, None)
             ax.imshow(
                 sub,
@@ -331,7 +429,9 @@ class _Image:
                         ax.annotate(str(d["id"]), (d["j"], d["i"]), xytext=(3, 3), textcoords="offset points", color="white", fontsize=6)
             ax.set_xlim(j0 - 0.5, j1 - 0.5)
             ax.set_ylim(i0 - 0.5, i1 - 0.5)
-            ax.set_title(f"#{c['id']} ({c['i']},{c['j']}) con {c['contrast']:.0f}", fontsize=7)
+            loc = f" loc {c['local']:.0f}" if c.get("local") is not None else ""
+            tag = " res" if c.get("residual") else ""
+            ax.set_title(f"#{c['id']}{tag} ({c['i']},{c['j']}) con {c['contrast']:.0f}{loc}", fontsize=7)
         fig.tight_layout()
         buf = io.BytesIO()
         fig.savefig(buf, format="png")
@@ -360,19 +460,60 @@ class _Image:
             for k in order
         ]
 
-    def find_candidates(self, min_contrast=20.0, merge_dist=5.0, n_max=500):
+    def find_candidates(self, min_contrast=20.0, merge_dist=5.0, n_max=500, faint_contrast=0.0, inner=0.7,
+                        residual_sigma=(5.0, 10.0)):
         """Compact source candidates: local maxima standing out from their surroundings.
 
         Chains of peaks closer than *merge_dist* are merged into one candidate at
         the brightest peak, with all peak positions kept as ``members``.
-        """
-        peaks = self.find_peaks(
-            0, self.shp[0], 0, self.shp[1],
-            min_rel_flux=10 * self.floor / self.max,
-            min_contrast=min_contrast, size=7, n_max=n_max,
-        )
 
-        # union-find over close peaks, the root is always the brightest (first) peak
+        With ``0 < faint_contrast < min_contrast``, the peaks of a contrast between the two
+        within ``inner`` of the field radius (and not next to a candidate) follow as faint
+        candidates (``faint: True``, ids after the others): a reviewed list instead of free
+        additions by the agent. The candidates above ``min_contrast`` are the same either way.
+        """
+        def peaks_of(contrast, n):
+            return self.find_peaks(
+                0, self.shp[0], 0, self.shp[1],
+                min_rel_flux=10 * self.floor / self.max,
+                min_contrast=contrast, size=7, n_max=n,
+            )
+
+        self.candidates = []
+        self._add_candidates(peaks_of(min_contrast, n_max), merge_dist)
+        if 0 < faint_contrast < min_contrast:
+            members = [m for c in self.candidates for m in c["members"]]
+            ci, cj = (self.shp[0] - 1) / 2, (self.shp[1] - 1) / 2
+            rmax = inner * min(self.shp) / 2
+            faint = [
+                p for p in peaks_of(faint_contrast, 2 * n_max)
+                if p["contrast"] < min_contrast
+                and np.hypot(p["i"] - ci, p["j"] - cj) <= rmax
+                and not any(np.hypot(p["i"] - m["i"], p["j"] - m["j"]) <= merge_dist for m in members)
+            ]
+            self._add_candidates(faint, merge_dist, faint=True)
+        if self.res_z is not None:
+            # residual candidates: compact peaks of the residual (in its local sigma) that no candidate of the sky
+            # covers; dipoles (a model source misplaced or misshaped) are hints, not candidates
+            from .residual import residual_peaks
+
+            members = [(m["i"], m["j"]) for c in self.candidates for m in c["members"]]
+            thr = tuple(float(x) for x in np.atleast_1d(residual_sigma).tolist()) * (1 if np.size(residual_sigma) > 1 else 2)
+            peaks, self.dipoles = residual_peaks(
+                self.res_z, thresholds=thr[:2], inner=inner, size=max(5, int(round(1.4 * merge_dist))),
+                merge_dist=merge_dist, avoid=members,
+            )
+            for p in peaks:
+                v = float(self.val[p["i"], p["j"]])
+                self.candidates.append(dict(
+                    id=len(self.candidates), i=p["i"], j=p["j"], rel_flux=float(f"{v / self.max:.3g}"),
+                    contrast=float(f"{self.contrast[p['i'], p['j']]:.3g}"), local=None, residual=True,
+                    sigma=p["sigma"], members=[dict(i=p["i"], j=p["j"])],
+                ))
+        return self.candidates
+
+    def _add_candidates(self, peaks, merge_dist, faint=False):
+        """Merge chains of close peaks (union-find, the root is the brightest peak) into candidates."""
         root = list(range(len(peaks)))
 
         def find(a):
@@ -387,13 +528,32 @@ class _Image:
                     ra, rb = find(a), find(b)
                     root[max(ra, rb)] = min(ra, rb)
 
-        self.candidates = []
         for a, p in enumerate(peaks):
             if find(a) != a:
                 continue
             members = [dict(i=q["i"], j=q["j"]) for b, q in enumerate(peaks) if find(b) == a]
-            self.candidates.append(dict(id=len(self.candidates), **p, members=members))
-        return self.candidates
+            local = self.local_contrast(p["i"], p["j"], 0.6 * merge_dist, 1.2 * merge_dist)
+            cand = dict(id=len(self.candidates), **p, local=local, members=members)
+            if faint:
+                cand["faint"] = True
+            self.candidates.append(cand)
+
+    def local_contrast(self, i, j, r_in, r_out):
+        """Peak against the median of the ring r_in < r <= r_out around it (radii in pixels).
+
+        With the default merge distance of 5 base pixels the ring is 3-6 base pixels wide, and it
+        scales with the zoom like the merge distance. Unlike ``contrast`` (median filter of 15 px), it
+        measures a compact source against the emission right around it, e.g. a lobe it sits on.
+        """
+        r_out = max(r_out, r_in + 1.0)
+        n = int(np.ceil(r_out))
+        i0, i1, j0, j1 = self.clip_box(i - n, i + n + 1, j - n, j + n + 1)
+        ii, jj = np.mgrid[i0:i1, j0:j1]
+        rr = np.hypot(ii - i, jj - j)
+        ring = self.val[i0:i1, j0:j1][(rr > r_in) & (rr <= r_out)]
+        if ring.size == 0:
+            return None
+        return float(f"{self.val[i, j] / max(float(np.median(ring)), self.floor):.3g}")
 
     def find_pairs(self, max_dist=40.0, max_ratio=15.0, min_bridge=0.0, min_align=0.8):
         """Close candidate pairs of similar flux, possible lobes of one radio galaxy.
@@ -499,15 +659,24 @@ def boxes_to_maps(
     n_orders=5,
     obj_threshold=1e-3,
     obj_min_frac=0.1,
+    obj_bridge=0,
     compact_threshold=0.05,
     compact_box=8,
     snap_radius=3,
     min_pix=4,
+    point_px=1,
+    embedded=(),
+    embed_margin=3,
+    residual_srcs=(),
+    res_z=None,
+    res_out=None,
+    res_threshold=0.3,
 ):
     """Convert object boxes and compact source positions into detection maps.
 
-    Every source is turned into a mask. Single-pixel masks become point sources,
-    all others extended objects.
+    Every source is turned into a mask. Masks that fit into ``point_px`` x ``point_px``
+    pixels (a single pixel by default) become point sources at their peak, all others
+    extended objects.
 
     Parameters
     ----------
@@ -543,6 +712,35 @@ def boxes_to_maps(
         components of at least this fraction of the main body's size, e.g. lobes
         separated at the threshold, but not stray patches of the background.
         Default is 0.1.
+    obj_bridge : int, optional
+        Pieces of an extended object closer than about ``2 * obj_bridge`` pixels count as one piece
+        (connected after a dilation by ``obj_bridge`` pixels; the mask itself stays at the threshold),
+        so that a knotty jet that the threshold breaks at faint gaps stays one body instead of losing
+        its fragments to ``obj_min_frac``. Pieces with a compact source are never bridged (sources of
+        their own). Default is 0 (no bridging).
+    point_px : int, optional
+        Masks at most this many pixels wide in both directions become point
+        sources: the zoom factor of the reconstruction, so that a point source
+        is one base pixel at any zoom. Default is 1.
+    embedded : list of dict, optional
+        Positions (keys ``i``, ``j``) of compact sources embedded in extended
+        objects. They become point sources at their snapped peak, independent
+        of ``point_px``, and the objects keep their full masks. Only sources on
+        an object's mask (within ``embed_margin * point_px`` pixels) count as
+        embedded; the others are treated as normal compact sources.
+    embed_margin : int, optional
+        Distance in base pixels from an object's mask within which an embedded
+        source still counts as on the object. Default is 3.
+    residual_srcs : list of dict, optional
+        Positions (``i``, ``j``) of compact sources found in the residual
+        ``res_z`` (residual / local sigma). They may be invisible in ``val``,
+        so they are snapped to the residual peak and their mask is the region
+        of the residual above ``res_threshold`` of the peak. They always become
+        tiles, never points directly: a wrong point would confirm itself (it
+        makes a sharp peak that the next detection accepts again); the
+        promotion turns a compact tile into a point later, from the posterior.
+        Their snapped positions are appended to the list ``res_out``, for the
+        model step.
 
     Returns
     -------
@@ -587,6 +785,15 @@ def boxes_to_maps(
         # largest component (main body) and other components of at least obj_min_frac of
         # its size, except those containing a compact source (sources of their own)
         lbl, n_lbl = label(mask)
+        if keep_all and obj_bridge > 0 and n_lbl > 1:
+            # pieces closer than ~2 obj_bridge px are one piece (gaps of a jet), except those with a compact source
+            own = set(np.unique(lbl[peak_map[i0:i1, j0:j1]])) - {0}
+            plain = mask & ~np.isin(lbl, list(own))
+            bridged, n_br = label(binary_dilation(plain, iterations=int(obj_bridge)))
+            new = np.where(plain, bridged, 0)
+            for k, c in enumerate(sorted(own), start=1):
+                new[lbl == c] = n_br + k
+            lbl, n_lbl = new, n_br + len(own)
         keep = [lbl[peak]] if lbl[peak] else []
         if keep_all and n_lbl:
             sizes = np.bincount(lbl.ravel(), minlength=n_lbl + 1)
@@ -606,14 +813,31 @@ def boxes_to_maps(
         src = np.zeros(val.shape, dtype=bool)
         src[i0:i1, j0:j1] = mask
         taken[:] |= src
-        if src.sum() == 1:
-            ps_map[src] = 1
+        ii, jj = np.nonzero(src)
+        if max(np.ptp(ii), np.ptp(jj)) + 1 <= point_px:
+            ps_map[i0 + peak[0], j0 + peak[1]] = 1
         else:
             maps.append(src.astype("float64"))
 
     # extended objects first, they claim their pixels
     for obj in objects:
         add_mask(img.clip_box(obj["i0"], obj["i1"], obj["j0"], obj["j1"]), obj_threshold, True)
+    n_obj = len(maps)
+
+    # embedded sources: only those on an object's emission (its mask), the others are normal compact sources
+    on_obj = np.zeros(val.shape, dtype=bool)
+    for m in maps[:n_obj]:
+        on_obj |= m > 0
+    if embedded and on_obj.any():
+        on_obj = binary_dilation(on_obj, iterations=max(1, int(embed_margin * point_px)))
+    emb_peaks = []
+    for src in embedded:
+        p = snap(src)
+        if on_obj[p]:
+            emb_peaks.append(p)
+        else:
+            print(f"embedded source at {p} is not on an object's emission: a normal compact source")
+            peaks.append(p)
 
     # groups (e.g. the lobes of a radio galaxy): one object from the members and the bridges between them
     for grp in group_peaks:
@@ -645,26 +869,90 @@ def boxes_to_maps(
         box = img.clip_box(i - compact_box, i + compact_box + 1, j - compact_box, j + compact_box + 1)
         add_mask(box, compact_threshold, False)
 
+    # sources found in the residual: snapped and masked on the residual (they may be invisible in the sky)
+    if residual_srcs and res_z is not None:
+        z = np.asarray(res_z, dtype="float64")
+        for src in residual_srcs:
+            i0, i1, j0, j1 = img.clip_box(src["i"] - snap_radius, src["i"] + snap_radius + 1,
+                                          src["j"] - snap_radius, src["j"] + snap_radius + 1)
+            k = np.unravel_index(np.argmax(z[i0:i1, j0:j1]), (i1 - i0, j1 - j0))
+            p = (int(k[0] + i0), int(k[1] + j0))
+            if taken[p]:
+                continue
+            b0, b1, c0, c1 = img.clip_box(p[0] - compact_box, p[0] + compact_box + 1,
+                                          p[1] - compact_box, p[1] + compact_box + 1)
+            sub = z[b0:b1, c0:c1]
+            lbl, _ = label((sub >= res_threshold * z[p]) & ~taken[b0:b1, c0:c1])
+            mask = lbl == lbl[p[0] - b0, p[1] - c0] if lbl[p[0] - b0, p[1] - c0] else np.zeros_like(sub, dtype=bool)
+            mask[p[0] - b0, p[1] - c0] = True
+            src_map = np.zeros(val.shape, dtype=bool)
+            src_map[b0:b1, c0:c1] = mask
+            taken |= src_map
+            maps.append(src_map.astype("float64"))  # always a tile (or an object if wide): points only by promotion
+            if res_out is not None:
+                res_out.append(list(p))
+
+    # embedded sources: points on top of the objects, which keep their masks
+    for p in emb_peaks:
+        ps_map[p] = 1
+
     # sort the object maps by size in descending order
     cl_map = np.array(maps).reshape((len(maps),) + val.shape)
     cl_map = cl_map[np.argsort(-cl_map.sum(axis=(1, 2)), kind="stable")]
     return ps_map, cl_map
 
 
-def _prepare(reconstruction, n_orders, view_px, min_contrast, merge_dist, pair_dist, pair_ratio):
+def _prepare(reconstruction, n_orders, view_px, min_contrast, merge_dist, pair_dist, pair_ratio, embedded=False,
+             faint_contrast=0.0, residual=None, residual_sigma=(5.0, 10.0)):
     """Image, compact candidates, pair hints and the introductory text of a detection task."""
     val = np.squeeze(np.asarray(reconstruction.val, dtype="float64"))
     if val.ndim != 2:
         raise ValueError(f"agent detection needs a 2D image, got shape {val.shape}")
     img = _Image(val, n_orders=n_orders, view_px=view_px)
-    cands = img.find_candidates(min_contrast=min_contrast, merge_dist=merge_dist)
+    if residual:
+        from .residual import load_residual
+
+        img.res_z = load_residual(residual)
+    cands = img.find_candidates(min_contrast=min_contrast, merge_dist=merge_dist, faint_contrast=faint_contrast,
+                                residual_sigma=residual_sigma)
     pairs = img.find_pairs(max_dist=pair_dist, max_ratio=pair_ratio)
 
-    cand_txt = "\n".join(
-        f"{c['id']}: i={c['i']} j={c['j']} rel_flux={c['rel_flux']} contrast={c['contrast']}"
-        + (f" (merged with {len(c['members']) - 1} adjacent peaks)" if len(c["members"]) > 1 else "")
-        for c in cands
-    )
+    def line(c):
+        return (f"{c['id']}: i={c['i']} j={c['j']} rel_flux={c['rel_flux']} contrast={c['contrast']}"
+                + (f" local={c.get('local')}" if embedded else "")
+                + (f" (merged with {len(c['members']) - 1} adjacent peaks)" if len(c["members"]) > 1 else ""))
+
+    cand_txt = "\n".join(line(c) for c in cands if not c.get("faint") and not c.get("residual"))
+    faint = [c for c in cands if c.get("faint")]
+    if faint:
+        cand_txt += (
+            f"\n\nFaint candidates (contrast {faint_contrast}-{min_contrast}, inner field, not next to a candidate above): "
+            "review them like the others (contact sheets) and accept the sharp ones as compact sources (compact_ids). "
+            "Add extra compact sources only for sharp sources in neither list; an extra source needs a contrast of at "
+            f"least {faint_contrast}, fainter ones are dropped.\n" + "\n".join(line(c) for c in faint)
+        )
+    res_c = [c for c in cands if c.get("residual")]
+    if img.res_z is not None:
+        thr = [float(x) for x in np.atleast_1d(residual_sigma)]
+        cand_txt += (
+            "\n\nResidual candidates (residual.png): peaks of the dirty residual of the last reconstruction (the data "
+            "minus the model, in units of its local noise) that no candidate above covers, at least "
+            f"{thr[0]} sigma in the inner field (70 % of the radius) and {thr[-1]} sigma outside. The residual shows "
+            "flux in the data that the model does not contain, e.g. a compact source missing from a smooth "
+            "reconstruction. Accept a residual candidate as a compact source (compact_ids) if it is a compact, round "
+            "peak in the residual (the contact sheets show sky and residual side by side), not part of a ring or "
+            "stripe pattern around a bright source, and with the same rules for the position in the field as the "
+            "other candidates; it may be invisible in the sky image.\n"
+            + ("\n".join(f"{c['id']}: i={c['i']} j={c['j']} residual={c['sigma']} sigma, contrast in the sky "
+                          f"{c['contrast']}" for c in res_c) or "none")
+        )
+        if img.dipoles:
+            cand_txt += (
+                "\n\nDipoles in the residual (a positive and a negative peak next to each other): a source of the model "
+                "is misplaced or misshaped there; not a new source, no candidate. Hints for your decisions:\n"
+                + "\n".join(f"+{d['sigma']} sigma at i={d['i']} j={d['j']}, {d['sigma_neg']} sigma at i={d['i_neg']} "
+                             f"j={d['j_neg']}" for d in img.dipoles)
+            )
     pair_txt = "\n".join(
         f"{p['ids'][0]} + {p['ids'][1]}: dist={p['dist']} flux_ratio={p['flux_ratio']} "
         f"bridge={p['bridge']} align={p['align']}" + (" LIKELY LOBES" if p["likely"] else "")
@@ -673,7 +961,8 @@ def _prepare(reconstruction, n_orders, view_px, min_contrast, merge_dist, pair_d
     intro = (
         "Full reconstruction (log scale, compact candidates circled). Image summary:\n"
         + json.dumps(img.summary(), indent=1)
-        + f"\n\nCompact candidates (contrast >= {min_contrast}, brightest first):\n"
+        + f"\n\nCompact candidates (contrast >= {min_contrast}, brightest first{', faint ones after them' if faint else ''}"
+        + f"{', residual ones at the end' if res_c else ''}):\n"
         + cand_txt
         + f"\n\nClose candidate pairs (dist <= {pair_dist} px, flux ratio <= {pair_ratio}), "
         "possible lobes of one radio galaxy:\n"
@@ -702,8 +991,21 @@ def check_submission(submission, cands):
     for k, src in enumerate(submission["extra_compact"]):
         if not (is_int(src.get("i")) and is_int(src.get("j"))):
             errors.append(f"extra_compact[{k}] needs integer i, j")
+    # embedded sources (optional fields, older submissions have none)
+    for key in ("embedded_ids", "extra_embedded"):
+        if not isinstance(submission.get(key, []), list):
+            errors.append(f"'{key}' must be a list")
+    if errors:
+        raise ValueError("invalid submission: " + "; ".join(errors))
+    for k, src in enumerate(submission.get("extra_embedded", [])):
+        if not (is_int(src.get("i")) and is_int(src.get("j"))):
+            errors.append(f"extra_embedded[{k}] needs integer i, j")
     known = {c["id"] for c in cands}
-    ids = list(submission["compact_ids"])
+    emb = set(submission.get("embedded_ids", []))
+    both = sorted(emb & (set(submission["compact_ids"]) | {k for g in submission["groups"] for k in g.get("ids") or []}))
+    if both:
+        errors.append(f"candidates {both} are embedded and compact or grouped at the same time")
+    ids = list(submission["compact_ids"]) + list(emb)
     for k, grp in enumerate(submission["groups"]):
         if not isinstance(grp.get("ids"), list) or len(grp["ids"]) < 2:
             errors.append(f"groups[{k}] needs a list 'ids' with at least two candidate ids")
@@ -716,27 +1018,49 @@ def check_submission(submission, cands):
         raise ValueError("invalid submission: " + "; ".join(errors))
 
 
-def submission_to_maps(val, submission, cands, **mask_kwargs):
+def submission_to_maps(val, submission, cands, min_extra_contrast=0.0, **mask_kwargs):
     """Detection maps from a submission, see ``boxes_to_maps`` for the mask settings.
 
     Ids in a group are not used as single compact sources; merged candidates
-    (several adjacent peaks) are built like groups of their peaks.
+    (several adjacent peaks) are built like groups of their peaks. Extra compact
+    sources whose largest contrast within ``snap_radius`` is below
+    ``min_extra_contrast`` are dropped (0: all are kept).
     """
     by_id = {c["id"]: c for c in cands}
+    if min_extra_contrast > 0 and submission["extra_compact"]:
+        img = _Image(np.asarray(val, dtype="float64"))
+        rad = int(mask_kwargs.get("snap_radius", 3))
+        keep = []
+        for e in submission["extra_compact"]:
+            i0, i1, j0, j1 = img.clip_box(e["i"] - rad, e["i"] + rad + 1, e["j"] - rad, e["j"] + rad + 1)
+            con = float(np.max(img.contrast[i0:i1, j0:j1]))
+            if con >= min_extra_contrast:
+                keep.append(e)
+            else:
+                print(f"extra compact source at ({e['i']}, {e['j']}) dropped: contrast {con:.1f} < {min_extra_contrast}")
+        submission = dict(submission, extra_compact=keep)
     groups = [
         [m for k in grp["ids"] if k in by_id for m in by_id[k]["members"]]
         for grp in submission["groups"]
     ]
     grouped = {k for grp in submission["groups"] for k in grp["ids"]}
     compact = list(submission["extra_compact"])
+    residual_srcs = []
     for k in submission["compact_ids"]:
         if k not in by_id or k in grouped:
             continue
-        if len(by_id[k]["members"]) > 1:
+        if by_id[k].get("residual") and mask_kwargs.get("res_z") is not None:
+            residual_srcs.append(by_id[k])  # found in the residual: snapped and masked on the residual
+        elif len(by_id[k]["members"]) > 1:
             groups.append(by_id[k]["members"])
         else:
             compact.append(by_id[k])
-    return boxes_to_maps(val, submission["objects"], compact, [grp for grp in groups if grp], **mask_kwargs)
+    embedded = [by_id[k] for k in submission.get("embedded_ids", []) if k in by_id]
+    embedded += list(submission.get("extra_embedded", []))
+    return boxes_to_maps(
+        val, submission["objects"], compact, [grp for grp in groups if grp], embedded=embedded,
+        residual_srcs=residual_srcs, **mask_kwargs
+    )
 
 
 def agent_detect(
@@ -752,9 +1076,15 @@ def agent_detect(
     pair_ratio=15.0,
     obj_threshold=1e-3,
     obj_min_frac=0.1,
+    obj_bridge=0,
     compact_threshold=0.05,
     compact_box=8,
     snap_radius=3,
+    point_px=1,
+    embedded=False,
+    faint_contrast=0.0,
+    residual=None,
+    residual_sigma=(5.0, 10.0),
     max_tokens=16000,
     client=None,
     print_det=True,
@@ -783,7 +1113,7 @@ def agent_detect(
     pair_dist, pair_ratio : float, optional
         Maximum distance (pixels) and flux ratio of candidate pairs listed to the
         agent as possible lobes of one radio galaxy. Default is 40 and 15.
-    obj_threshold, obj_min_frac, compact_threshold, compact_box, snap_radius : optional
+    obj_threshold, obj_min_frac, obj_bridge, compact_threshold, compact_box, snap_radius, point_px : optional
         Mask settings, see ``boxes_to_maps``.
     max_tokens : int, optional
         Maximum number of output tokens per model call. Default is 16000.
@@ -813,7 +1143,8 @@ def agent_detect(
         client = anthropic.Anthropic()
 
     val, img, cands, pairs, intro = _prepare(
-        reconstruction, n_orders, view_px, min_contrast, merge_dist, pair_dist, pair_ratio
+        reconstruction, n_orders, view_px, min_contrast, merge_dist, pair_dist, pair_ratio, embedded, faint_contrast,
+        residual, residual_sigma,
     )
 
     def image_block(data):
@@ -838,8 +1169,8 @@ def agent_detect(
         response = client.beta.messages.create(
             model=model,
             max_tokens=max_tokens,
-            system=SYSTEM_PROMPT,
-            tools=TOOLS,
+            system=system_prompt(embedded),
+            tools=TOOLS[:-1] + [submit_tool(embedded)],
             messages=messages,
             output_config={"effort": effort},
             betas=["server-side-fallback-2026-07-01"],
@@ -904,15 +1235,22 @@ def agent_detect(
     if submission is None:
         raise RuntimeError(f"agent_detect: no detection submitted after {max_turns} turns")
     log["submission"] = submission
+    res_out = []
+    log["residual_positions"] = res_out
 
     ps_map, cl_map = submission_to_maps(
         val, submission, cands,
         n_orders=n_orders,
         obj_threshold=obj_threshold,
         obj_min_frac=obj_min_frac,
+        obj_bridge=obj_bridge,
         compact_threshold=compact_threshold,
         compact_box=compact_box,
         snap_radius=snap_radius,
+        point_px=point_px,
+        min_extra_contrast=faint_contrast,
+        res_z=img.res_z,
+        res_out=res_out,
     )
     if print_det:
         print(f"n point sources: {int(ps_map.sum())}")
@@ -927,14 +1265,21 @@ def agent_detect(
 # ---------------------------------------------------------------------------
 
 
-def _task_settings(n_orders, view_px, min_contrast, merge_dist, pair_dist, pair_ratio):
-    return dict(
+def _task_settings(n_orders, view_px, min_contrast, merge_dist, pair_dist, pair_ratio, faint_contrast=0.0,
+                   residual=None, residual_sigma=(5.0, 10.0)):
+    out = dict(
         n_orders=n_orders, view_px=view_px, min_contrast=min_contrast,
         merge_dist=merge_dist, pair_dist=pair_dist, pair_ratio=pair_ratio,
     )
+    if faint_contrast:  # only then: the tool commands of older tasks stay as they were
+        out["faint_contrast"] = faint_contrast
+    if residual:  # the residual of the reconstruction ({it-1}_res.npz) and the thresholds (inner, outer field)
+        out["residual"] = residual
+        out["residual_sigma"] = [float(x) for x in np.atleast_1d(residual_sigma)]
+    return out
 
 
-def export_task(reconstruction, task_dir, rec_path=None, submission_file=None, **settings):
+def export_task(reconstruction, task_dir, rec_path=None, submission_file=None, embedded=False, **settings):
     """Write a detection task for manual mode.
 
     The task contains the same information the API agent gets: the overview
@@ -945,34 +1290,49 @@ def export_task(reconstruction, task_dir, rec_path=None, submission_file=None, *
     """
     import os
 
-    val, img, cands, pairs, intro = _prepare(reconstruction, **settings)
+    val, img, cands, pairs, intro = _prepare(reconstruction, **settings, embedded=embedded)
     os.makedirs(task_dir, exist_ok=True)
 
     with open(os.path.join(task_dir, "overview.png"), "wb") as f:
         f.write(base64.standard_b64decode(img.render(0, img.shp[0], 0, img.shp[1], "log")))
+    if img.res_z is not None:
+        with open(os.path.join(task_dir, "residual.png"), "wb") as f:
+            f.write(base64.standard_b64decode(img.render(0, img.shp[0], 0, img.shp[1], "residual")))
+    # zoom and maximum of the image: the comparison with later iterations works in base pixels and fluxes
+    factor = getattr(getattr(reconstruction, "grid", None), "factor", 1)
+    meta = dict(shape=list(val.shape), zoom=int(np.max(np.atleast_1d(factor))), image_max=float(np.nanmax(val)))
     with open(os.path.join(task_dir, "candidates.json"), "w") as f:
-        json.dump(dict(settings=settings, candidates=cands, pairs=pairs), f, indent=1)
+        json.dump(dict(settings=settings, meta=meta, candidates=cands, pairs=pairs), f, indent=1)
     with open(os.path.join(task_dir, "submission_template.json"), "w") as f:
-        json.dump(dict(objects=[], groups=[], compact_ids=[], extra_compact=[]), f, indent=1)
+        template = dict(objects=[], groups=[], compact_ids=[], extra_compact=[])
+        json.dump(template | (dict(embedded_ids=[], extra_embedded=[]) if embedded else {}), f, indent=1)
 
-    opts = " ".join(f"--{k.replace('_', '-')} {v}" for k, v in settings.items() if k != "view_px")
+    opts = " ".join(f"--{k.replace('_', '-')} " + (" ".join(str(x) for x in v) if isinstance(v, list | tuple) else str(v))
+                    for k, v in settings.items() if k != "view_px")
     rec = rec_path or "<rec.pkl>"
     tool = f"python -m aim_resolve.agent_detect {{}} {rec} {opts}"
-    schema = json.dumps(TOOLS[-1]["input_schema"], indent=1)
+    schema = json.dumps(submit_tool(embedded)["input_schema"], indent=1)
     task = f"""# Source detection task
 
 ## Instructions
 
-{SYSTEM_PROMPT}
+{system_prompt(embedded)}
 
 ## Tools
 
 Run from any directory with the aim-resolve environment (all coordinates are array indices):
 
-- zoom:  `{tool.format("view")} --box I0 I1 J0 J1 [--scale linear] --out FILE.png`
+- zoom:  `{tool.format("view")} --box I0 I1 J0 J1 [--scale linear{" | --scale residual" if img.res_z is not None else ""}] --out FILE.png`
 - candidate sheet (up to 40 ids): `{tool.format("sheet")} --ids ID ID ... --out FILE.png`
-- peaks: `{tool.format("peaks")} --box I0 I1 J0 J1 --min-rel-flux 0.001`
+- peaks: `{tool.format("peaks")} --box I0 I1 J0 J1 --min-rel-flux 0.001 [--peak-contrast C] [--n-max N]`
+  (brightest first; `--peak-contrast` keeps only peaks standing out from their surroundings by at least C,
+  `--n-max` lists up to N peaks, at most 1000)
 - stats: `{tool.format("stats")} --box I0 I1 J0 J1`
+
+Required before you submit: check the whole field for missed compact sources. Run peaks over the full
+image with e.g. `--peak-contrast 4 --n-max 300` and compare with the candidate list; look at every sharp
+peak that is not a candidate. Only these commands are permitted, exactly in this form: no pipes,
+redirections or other programs.
 
 ## Submission
 
@@ -997,6 +1357,15 @@ Then run the detect step again; it builds the detection maps from the submission
     return cands, pairs
 
 
+def task_candidates(reconstruction, n_orders=5, view_px=768, min_contrast=20.0, merge_dist=5.0, pair_dist=40.0,
+                    pair_ratio=15.0, faint_contrast=0.0, residual=None, residual_sigma=(5.0, 10.0), **_other):
+    """Image (``_Image``) and compact candidates of a detection task, as the agent gets them."""
+    settings = _task_settings(n_orders, view_px, min_contrast, merge_dist, pair_dist, pair_ratio, faint_contrast,
+                              residual, residual_sigma)
+    _, img, cands, _, _ = _prepare(reconstruction, **settings)
+    return img, cands
+
+
 def manual_detect(
     reconstruction,
     task_dir,
@@ -1010,9 +1379,15 @@ def manual_detect(
     pair_ratio=15.0,
     obj_threshold=1e-3,
     obj_min_frac=0.1,
+    obj_bridge=0,
     compact_threshold=0.05,
     compact_box=8,
     snap_radius=3,
+    point_px=1,
+    embedded=False,
+    faint_contrast=0.0,
+    residual=None,
+    residual_sigma=(5.0, 10.0),
     print_det=True,
     **_api_settings,
 ):
@@ -1029,30 +1404,88 @@ def manual_detect(
     """
     import os
 
-    settings = _task_settings(n_orders, view_px, min_contrast, merge_dist, pair_dist, pair_ratio)
+    settings = _task_settings(n_orders, view_px, min_contrast, merge_dist, pair_dist, pair_ratio, faint_contrast,
+                              residual, residual_sigma)
     if not os.path.exists(submission_file):
-        export_task(reconstruction, task_dir, rec_path, submission_file, **settings)
+        export_task(reconstruction, task_dir, rec_path, submission_file, embedded=embedded, **settings)
         return None
 
     with open(submission_file) as f:
         submission = json.load(f)
-    val, _, cands, pairs, _ = _prepare(reconstruction, **settings)
+    val, img, cands, pairs, _ = _prepare(reconstruction, **settings)
     check_submission(submission, cands)
+    res_out = []
 
     ps_map, cl_map = submission_to_maps(
         val, submission, cands,
         n_orders=n_orders,
         obj_threshold=obj_threshold,
         obj_min_frac=obj_min_frac,
+        obj_bridge=obj_bridge,
         compact_threshold=compact_threshold,
         compact_box=compact_box,
         snap_radius=snap_radius,
+        point_px=point_px,
+        min_extra_contrast=faint_contrast,
+        res_z=img.res_z,
+        res_out=res_out,
     )
-    log = dict(model="manual", candidates=cands, pairs=pairs, submission=submission)
+    log = dict(model="manual", candidates=cands, pairs=pairs, submission=submission, residual_positions=res_out)
     if print_det:
         print(f"n point sources: {int(ps_map.sum())}")
         print(f"n objects: {cl_map.shape[0]}")
     return ps_map, cl_map, log
+
+
+def render_components(path, out, prefixes=None, n_orders=5, max_sub=40, cutout=16):
+    """Image of the fitted components of a reconstruction (``{it}_rec_components.npz``): objects on their
+    grid, the brightest tiles of each tile class, and cutouts of the components around each point source.
+    Panel titles give the component and its position in pixel indices of the reconstruction."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    with np.load(path) as f:
+        meta = json.loads(str(f["meta"]))
+        arrs = {k: np.asarray(f[k], dtype="float64") for k in f.files if k != "meta"}
+    zoom = meta.get("zoom", 1)
+    top = max((np.nanmax(arrs[k]) for k in meta["components"] if arrs[k].size), default=1.0)
+    panels = []
+    for prefix, cm in meta["components"].items():
+        if prefixes and prefix not in prefixes:
+            continue
+        if cm["kind"] == "object":
+            b = cm["box"]
+            panels.append((f"{prefix} [{int(b[0] * zoom)}:{int(b[1] * zoom)}, {int(b[2] * zoom)}:{int(b[3] * zoom)}]", arrs[prefix]))
+        elif cm["kind"] == "tile":
+            tiles = arrs[prefix]
+            order = np.argsort([-np.nanmax(t) for t in tiles])[:max_sub]
+            for n in sorted(order):
+                b = cm["boxes"][n]
+                c = (int((b[0] + b[1]) / 2 * zoom), int((b[2] + b[3]) / 2 * zoom))
+                panels.append((f"{prefix}[{n}] at {c}", tiles[n]))
+        else:
+            h = cutout * zoom // 2
+            pad = np.pad(arrs["sum"], h)
+            for n, p in enumerate(cm["coords"][:max_sub]):
+                i, j = int(p[0] * zoom), int(p[1] * zoom)
+                panels.append((f"{prefix}[{n}] at ({i}, {j})", pad[i : i + 2 * h, j : j + 2 * h]))
+    if not panels:
+        raise ValueError(f"no components {prefixes or ''} in {path}")
+    n = len(panels)
+    cols = int(np.ceil(np.sqrt(n)))
+    rows = int(np.ceil(n / cols))
+    fig, axes = plt.subplots(rows, cols, figsize=(2.2 * cols, 2.2 * rows), squeeze=False)
+    for ax in axes.ravel():
+        ax.set_axis_off()
+    for ax, (title, img) in zip(axes.ravel(), panels, strict=False):
+        ax.imshow(np.log10(np.clip(img, top * 10.0**-n_orders, None)).T, origin="lower", cmap="inferno",
+                  vmin=np.log10(top) - n_orders, vmax=np.log10(top))
+        ax.set_title(title, fontsize=6)
+    fig.tight_layout()
+    fig.savefig(out, dpi=110)
+    plt.close(fig)
 
 
 def main(argv=None):
@@ -1062,11 +1495,11 @@ def main(argv=None):
     from .img_data import ImageData
 
     parser = argparse.ArgumentParser(prog="python -m aim_resolve.agent_detect", description=main.__doc__)
-    parser.add_argument("tool", choices=["view", "sheet", "peaks", "stats"])
-    parser.add_argument("rec", help="reconstruction pickle ({it}_rec.pkl)")
+    parser.add_argument("tool", choices=["view", "sheet", "peaks", "stats", "components"])
+    parser.add_argument("rec", help="reconstruction pickle ({it}_rec.pkl); components: {it}_rec_components.npz")
     parser.add_argument("--box", nargs=4, type=int, metavar=("I0", "I1", "J0", "J1"))
     parser.add_argument("--ids", nargs="+", type=int, help="candidate ids for sheet (up to 40)")
-    parser.add_argument("--scale", choices=["log", "linear"], default="log")
+    parser.add_argument("--scale", choices=["log", "linear", "residual"], default="log")
     parser.add_argument("--out", help="output PNG of view or sheet")
     parser.add_argument("--min-rel-flux", type=float, default=1e-3)
     parser.add_argument("--n-orders", type=int, default=5)
@@ -1075,14 +1508,33 @@ def main(argv=None):
     parser.add_argument("--merge-dist", type=float, default=5.0)
     parser.add_argument("--pair-dist", type=float, default=40.0)
     parser.add_argument("--pair-ratio", type=float, default=15.0)
+    parser.add_argument("--faint-contrast", type=float, default=0.0, help="faint candidates down to this contrast")
+    parser.add_argument("--residual", help="residual of the reconstruction ({it}_res.npz): residual candidates and views")
+    parser.add_argument("--residual-sigma", nargs="+", type=float, default=[5.0, 10.0],
+                        help="residual candidates: minimum sigma in the inner and the outer field")
+    parser.add_argument("--peak-contrast", type=float, default=0.0, help="peaks: minimum contrast to the surroundings")
+    parser.add_argument("--n-max", type=int, default=50, help="peaks: number of peaks listed (brightest first, up to 1000)")
+    parser.add_argument("--prefix", nargs="+", help="components: only these components (e.g. o0.2 t1.2)")
     args = parser.parse_args(argv)
+
+    if args.tool == "components":
+        if not args.out:
+            parser.error("components needs --out")
+        render_components(args.rec, args.out, args.prefix, n_orders=args.n_orders)
+        print(args.out)
+        return
 
     val = np.squeeze(np.asarray(ImageData.load(args.rec, dtype="float32").val, dtype="float64"))
     img = _Image(val, n_orders=args.n_orders, view_px=args.view_px)
+    if args.residual:
+        from .residual import load_residual
+
+        img.res_z = load_residual(args.residual)
     if args.tool == "sheet":
         if not (args.ids and args.out):
             parser.error("sheet needs --ids and --out")
-        img.find_candidates(min_contrast=args.min_contrast, merge_dist=args.merge_dist)
+        img.find_candidates(min_contrast=args.min_contrast, merge_dist=args.merge_dist, faint_contrast=args.faint_contrast,
+                            residual_sigma=args.residual_sigma)
         with open(args.out, "wb") as f:
             f.write(base64.standard_b64decode(img.render_sheet(args.ids[:40])))
         print(args.out)
@@ -1093,12 +1545,16 @@ def main(argv=None):
     if args.tool == "view":
         if not args.out:
             parser.error("view needs --out")
-        img.find_candidates(min_contrast=args.min_contrast, merge_dist=args.merge_dist)
+        img.find_candidates(min_contrast=args.min_contrast, merge_dist=args.merge_dist, faint_contrast=args.faint_contrast,
+                            residual_sigma=args.residual_sigma)
         with open(args.out, "wb") as f:
             f.write(base64.standard_b64decode(img.render(*box, args.scale)))
         print(args.out)
     elif args.tool == "peaks":
-        print(json.dumps(img.find_peaks(*box, min_rel_flux=args.min_rel_flux), indent=1))
+        peaks = img.find_peaks(
+            *box, min_rel_flux=args.min_rel_flux, min_contrast=args.peak_contrast, n_max=min(args.n_max, 1000)
+        )
+        print(json.dumps(peaks, indent=1))
     else:
         print(json.dumps(img.region_stats(*box), indent=1))
 

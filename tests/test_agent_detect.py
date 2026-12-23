@@ -104,6 +104,21 @@ class TestBoxesToMaps:
         _, cl_map = boxes_to_maps(sky, box, obj_threshold=0.05, obj_min_frac=0.0)
         assert cl_map[0, 60, 15] == 1
 
+    def test_bridge_keeps_the_fragments_of_a_jet(self):
+        """A jet broken by the threshold at a faint gap keeps its outer part with obj_bridge (agent44_m20 it 5);
+        a compact source next to the jet stays a source of its own."""
+        shape = (96, 96)
+        val = np.full(shape, 1e-3)
+        val += gaussian(shape, 30, 30, 4, 10.0)  # bright head (main body, ~450 px above the threshold, to i ~ 42)
+        val[46:65, 30] += 0.5  # thin outer jet (19 px < 10 % of the head) behind a 3 px gap
+        val += gaussian(shape, 55, 34, 0.8, 3.0)  # a compact source 4 px beside the outer jet
+        box = [dict(i0=5, i1=80, j0=5, j1=60)]
+        _, cl = boxes_to_maps(val, box, [dict(i=55, j=34)], obj_threshold=0.01)
+        assert cl[0, 30, 30] == 1 and cl[0, 60, 30] == 0  # the outer jet is lost (below obj_min_frac)
+        _, cl = boxes_to_maps(val, box, [dict(i=55, j=34)], obj_threshold=0.01, obj_bridge=3)
+        assert cl[0, 30, 30] == 1 and cl[0, 60, 30] == 1 and cl[0, 44, 30] == 0  # kept; the gap stays outside
+        assert cl[0, 55, 34] == 0 and cl.shape[0] == 2 and cl[1, 55, 34] == 1  # the compact source is not bridged
+
     def test_compact_source_in_box_but_separate_is_kept(self, sky):
         """A compact source not connected to the object in its box becomes its own source."""
         sky = sky + gaussian(sky.shape, 15, 65, 0.8, 2.0)
@@ -424,3 +439,42 @@ class TestManualDetect:
             check_submission(dict(objects=[], compact_ids=[], extra_compact=[]), cands)
         with pytest.raises(ValueError, match="at least two"):
             check_submission(dict(objects=[], groups=[dict(ids=[0])], compact_ids=[], extra_compact=[]), cands)
+
+
+def test_point_px_makes_a_zoomed_point_source_a_point():
+    # a point source on a 2x zoomed grid covers 2 x 2 pixels: a tile at point_px 1, a point at point_px 2
+    val = np.full((64, 64), 1e-4)
+    val[30:32, 40:42] = [[1.0, 0.9], [0.8, 0.7]]
+    src = [dict(i=30, j=40)]
+    ps1, cl1 = boxes_to_maps(val, [], src, compact_threshold=0.5)
+    assert ps1.sum() == 0 and cl1.shape[0] == 1
+    ps2, cl2 = boxes_to_maps(val, [], src, compact_threshold=0.5, point_px=2)
+    assert ps2.sum() == 1 and ps2[30, 40] == 1 and cl2.shape[0] == 0
+
+
+def test_faint_candidates_and_the_extra_check(tmp_path):
+    """Faint candidates follow the others (which stay the same), are listed separately in the task, and extra
+    compact sources below the faint contrast are dropped."""
+    from types import SimpleNamespace
+
+    from aim_resolve.agent_detect import export_task, submission_to_maps
+
+    n = 128
+    val = np.full((n, n), 1e-3) * (1 + 0.01 * np.random.default_rng(0).standard_normal((n, n)))
+    val[64, 64] += 0.5  # bright: a candidate
+    val[50, 70] += 0.006  # faint (contrast about 7): a faint candidate
+    val[5, 5] += 0.006  # faint, but in the outer field: no candidate
+    img = _Image(val)
+    main = img.find_candidates(min_contrast=20.0, merge_dist=5.0)
+    both = _Image(val).find_candidates(min_contrast=20.0, merge_dist=5.0, faint_contrast=4.0)
+    assert [c["id"] for c in both[: len(main)]] == [c["id"] for c in main] and all("faint" not in c for c in main)
+    faint = [c for c in both if c.get("faint")]
+    assert [(c["i"], c["j"]) for c in faint] == [(50, 70)] and faint[0]["id"] == len(main)
+    settings = dict(n_orders=5, view_px=256, min_contrast=20.0, merge_dist=5.0, pair_dist=40.0, pair_ratio=15.0,
+                    faint_contrast=4.0)
+    export_task(SimpleNamespace(val=val), str(tmp_path), "rec.pkl", "sub.json", **settings)
+    task = (tmp_path / "task.md").read_text()
+    assert "Faint candidates" in task and "--faint-contrast 4.0" in task
+    sub = dict(objects=[], groups=[], compact_ids=[0], extra_compact=[dict(i=50, j=70), dict(i=100, j=30)])
+    ps, cl = submission_to_maps(val, sub, both, min_extra_contrast=4.0)
+    assert len(cl) + int(ps.sum()) == 2  # the bright source and the faint extra; the empty spot is dropped

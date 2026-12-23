@@ -204,24 +204,49 @@ def overlap_groups(regions):
 
 
 def kept_pairs(reuse_sec, new_tile_prefix, old_tile_prefix):
-    """``{new name: old name}`` of the kept objects and tiles of a reuse section (``reuse.{it}``)."""
+    """``{new name: old name}`` of the kept objects and tiles of a reuse section (``reuse.{it}``).
+
+    Tiles are ``[new name, old name]`` pairs (``['t1.5[3]', 't0.4[7]']``, several tile sizes) or,
+    in the format of one tile component, ``[new index, old index]`` of the given tile prefixes.
+    """
     pairs = dict((reuse_sec or {}).get("objects", {}))
     for k, j in (reuse_sec or {}).get("tiles", []):
-        pairs[f"{new_tile_prefix}[{int(k)}]"] = f"{old_tile_prefix}[{int(j)}]"
+        if isinstance(k, str):
+            pairs[k] = j
+        else:
+            pairs[f"{new_tile_prefix}[{int(k)}]"] = f"{old_tile_prefix}[{int(j)}]"
     return pairs
 
 
-def copy_plan(new_regions, old_regions, pairs, same_grid):
-    """Decide per new component: 'copy' or 'refit', by overlap groups.
+def tile_copies(names):
+    """``{new tile prefix: {new index: (old tile prefix, old index)}}`` of ``{new tile name: old tile name}``."""
+    out = {}
+    for n, o in names.items():
+        pn, kn = n.split("[")
+        po, ko = o.split("[")
+        out.setdefault(pn, {})[int(kn[:-1])] = (po, int(ko[:-1]))
+    return out
 
-    A group is copied only if every member is kept (has an old counterpart in `pairs`), has the same
-    grid as its counterpart (`same_grid[name]`), and no old component in the group's region was
-    dropped (all old components overlapping the group are counterparts of its members).
+
+def copy_plan(new_regions, old_regions, pairs, same_grid, unstable=None):
+    """Decide per new component: 'copy', 'zoom' or 'refit', by overlap groups.
+
+    A group is taken over only if every member is kept (has an old counterpart in `pairs`), has the
+    same grid as its counterpart or the same box refined by a whole zoom factor (`same_grid[name]`),
+    and no old component in the group's region was dropped (all old components overlapping the group
+    are counterparts of its members). Members of a taken-over group on the same grid are copied, the
+    zoomed ones are zoom-fitted (fitted to their own old component on the finer grid).
+
+    `same_grid[name]`: True or ``'same'`` (same grid), ``'zoom'`` (refined by a whole factor), False
+    (another grid: refit).
+
+    `unstable`: new names whose old counterpart is not reliable as a start position (its latent mean
+    gives an image far off its posterior mean); their groups are refitted.
 
     Returns
     -------
     dict
-        ``{name: {'action': 'copy' | 'refit', 'group': [...], 'reason': ...}}``.
+        ``{name: {'action': 'copy' | 'zoom' | 'refit', 'group': [...], 'reason': ...}}``.
     """
     mapped = set(pairs.values())
     out = {}
@@ -230,8 +255,10 @@ def copy_plan(new_regions, old_regions, pairs, same_grid):
         for n in group:
             if n not in pairs:
                 reason = f"{n} is new"
-            elif not same_grid.get(n, False):
-                reason = f"{n} has a new grid (zoom)"
+            elif same_grid.get(n, False) not in (True, "same", "zoom"):
+                reason = f"{n} has another grid"
+            elif unstable and n in unstable:
+                reason = f"{pairs[n]}: latent mean far off its posterior mean"
             if reason:
                 break
         if reason is None:
@@ -240,7 +267,8 @@ def copy_plan(new_regions, old_regions, pairs, same_grid):
             if dropped:
                 reason = f"old {', '.join(dropped)} dropped in the group's region"
         for n in group:
-            out[n] = dict(action="refit" if reason else "copy", group=sorted(group)) | ({"reason": reason} if reason else {})
+            action = "refit" if reason else ("zoom" if same_grid.get(n) == "zoom" else "copy")
+            out[n] = dict(action=action, group=sorted(group)) | ({"reason": reason} if reason else {})
     return out
 
 
@@ -249,19 +277,34 @@ def renamed_latents(tree, old_prefix, new_prefix):
     return {new_prefix + k[len(old_prefix):]: v for k, v in tree.items() if k.startswith(old_prefix + " ")}
 
 
-def tile_slices(tree, old_prefix, new_prefix, new_tree, copies):
-    """Copy single tiles: ``copies = {new index: old index}``; every tile parameter has the copies on axis 0.
+def tile_slices(tree, old_prefix, new_prefix, new_tree, copies, n_copies=None):
+    """Copy single tiles: ``copies = {new index: old index}`` (all from `old_prefix`) or ``{new index:
+    (old prefix, old index)}`` (from several old tile components; `old_prefix` is then ignored).
+
+    Every tile parameter has the copies on axis 0, except for a tile component with a single tile,
+    which is built without the copy axis: ``n_copies = {prefix: number of tiles}`` names those
+    (default: every component has the copy axis).
 
     `new_tree` holds the (fitted or initial) parameters of the new tile component, which are
     overwritten at the kept indices. Returns the updated parameters of the new tile component.
     """
+    copies = {kn: (ko if isinstance(ko, tuple) else (old_prefix, ko)) for kn, ko in copies.items()}
+    n_copies = n_copies or {}
+
+    def single(prefix):
+        return n_copies.get(prefix, 2) == 1
+
     out = {}
     for k, v in new_tree.items():
         if not k.startswith(new_prefix + " "):
             continue
-        old = np.asarray(tree[old_prefix + k[len(new_prefix):]])
         v = np.array(v, copy=True)
-        for kn, ko in copies.items():
-            v[kn] = old[ko]
+        for kn, (po, ko) in copies.items():
+            old = np.asarray(tree[po + k[len(new_prefix):]])
+            old = old if single(po) else old[ko]
+            if single(new_prefix):
+                v = np.array(old, copy=True)
+            else:
+                v[kn] = old
         out[k] = v
     return out

@@ -22,6 +22,34 @@ from aim_resolve import (
 jax.config.update("jax_enable_x64", True)
 
 
+def plot_residual(cfg, it, sky_mdl, samples, odir, theme, pnl_dct):
+    """Dirty residual of the reconstruction in units of its local noise, with the model components drawn in."""
+    import numpy as np
+
+    from aim_resolve.plot.panels import _point_pixels, component_boxes
+    from aim_resolve.residual import compute_residual, save_residual
+
+    res = compute_residual(cfg, it, sky_mdl, samples)
+    if res is None:
+        return
+    zoom = int(np.max(np.atleast_1d(sky_mdl.grid.factor)))
+    z = save_residual(f"{odir}/files/{it}_res.npz", res, zoom=zoom)
+    tiles, objects = component_boxes(cfg.sections, sky_mdl.grid, it)
+    circles = []
+    for m in getattr(sky_mdl, "points", ()):
+        circles += [(x, y, max(4.0, 0.006 * max(z.shape))) for x, y in _point_pixels(m, sky_mdl.grid)]
+    n5, n10 = int((z > 5).sum()), int((z > 10).sum())
+    with plot_style(**theme):
+        plot_panels(
+            [dict(arrays=[np.clip(z, -10, 10)], labels=[f"residual / local sigma ({n5} px > 5, {n10} px > 10)"],
+                  overlays=[dict(boxes=tiles + objects, circles=circles, box_color="black", circle_color="black")], cmap="RdBu_r", norm="linear", vmin=-10, vmax=10)],
+            name=f"{it}_res.png",
+            odir=f"{odir}/plots",
+            step=f"reconstruct · it {it} · residual",
+            **pnl_dct,
+        )
+
+
 def main():
     """Run the KL optimization for sky model reconstruction and generate diagnostic plots."""
     print(jax.devices())
@@ -67,9 +95,27 @@ def main():
                     **pnl_dct,
                 )
 
+    # optionally the posterior mean of the sky after every KL iteration (base_report.dump_means), e.g. to test
+    # an early-stopping criterion for the majors afterwards
+    dump_means = bool(base_dct.get("base_report", {}).get("dump_means", False))
+    mdir = os.path.join(cfg.sections["opt"]["odir"], "means")
+    plots = os.path.isdir(odir + "/callback/")
+
     # define a callback function to plot the results of the optimization after each iteration
     def callback(samples, state, *args):
         nit = args[0] if len(args) > 0 else state.nit
+        from aim_resolve.monitor import current
+
+        if current() is not None:
+            current().event("kl", int(nit))  # time of every KL iteration (logs/{it}_reconstruct.json)
+        if dump_means:
+            import numpy as np
+
+            os.makedirs(mdir, exist_ok=True)
+            mean = np.asarray(samples.mean(sky_mdl), dtype="float32")
+            np.save(os.path.join(mdir, f"{nit:04d}.npy"), mean[mean.shape[0] // 2] if mean.ndim == 3 else mean)
+        if not plots:
+            return
         with plot_style(**theme):
             plot_components(
                 panel_models,
@@ -93,17 +139,18 @@ def main():
         visible_devices = jax.devices()
         samples, *_ = cfg.optimize_kl(
             position_or_samples=samples,
-            callback=callback if os.path.isdir(odir + "/callback/") else None,
+            callback=callback,  # always: the time of every KL iteration; plots / means only if switched on
             devices=visible_devices if len(visible_devices) > 1 else None,
         )
 
-    # plot the final results of the optimization: the full sky ({it}_rec) and, if there are components
-    # besides the background, the sky and all components with one shared colorbar ({it}_sep)
+    # plot the final results of the optimization: the full sky ({it}_sky) and, if there are components
+    # besides the background, the sky and all components with one shared colorbar ({it}_rec, sorted next to
+    # the pre-fit plot {it}_pre with the same panels)
     with plot_style(**theme):
         plot_components(
             [sky_mdl],
             samples,
-            name=f"{it}_rec.png",
+            name=f"{it}_sky.png",
             odir=f"{odir}/plots",
             step=f"reconstruct · it {it}",
             **sky_dct,
@@ -113,7 +160,7 @@ def main():
             plot_components(
                 panel_models,
                 samples,
-                name=f"{it}_sep.png",
+                name=f"{it}_rec.png",
                 odir=f"{odir}/plots",
                 step=f"reconstruct · it {it} · components",
                 **sky_dct,
@@ -126,6 +173,38 @@ def main():
     rec = ImageData(rec_val, sky_mdl.grid, f"{it}_rec")
     rec.save(name=f"{it}_rec", odir=f"{odir}/files")
 
+    # posterior mean of every component on its own grid, for the comparison of the detections over the
+    # iterations (base_agent.history: hints and images of the next detection)
+    if len(sky_mdl.models) > 1:
+        from aim_resolve.detect_history import save_components
+
+        try:
+            save_components(sky_mdl, samples, f"{odir}/files/{it}_rec_components.npz")
+        except Exception as err:  # only an aid for the next detection: never fail the reconstruction for it
+            print(f"warning: component maps not saved ({type(err).__name__}: {err})")
+
+    # dirty residual of the posterior mean (files/{it}_res.npz, plots/{it}_res.png): flux in the data that the model
+    # does not contain, for the residual candidates of the next detection (base_report.residual, default on)
+    if base_dct.get("base_report", {}).get("residual", True):
+        try:
+            plot_residual(cfg, it, sky_mdl, samples, odir, theme, pnl_dct)
+        except Exception as err:  # an aid for the next detection only: never fail the reconstruction for it
+            print(f"warning: residual not computed ({type(err).__name__}: {err})")
+
+    # report of the iteration: fit, components, decisions, prior excitations, hints, times (report/{it}_report.md)
+    if int(it) > 0:
+        try:
+            from aim_resolve.report import write_report
+
+            compare = base_dct.get("base_report", {}).get("compare") or []
+            print("report:", write_report(odir, int(it), compare))
+        except Exception as err:  # a summary only: never fail the reconstruction for it
+            print(f"warning: report not written ({type(err).__name__}: {err})")
+
 
 if __name__ == "__main__":
-    main()
+    from aim_resolve.monitor import track_step
+
+    # wall-clock time, peak GPU memory, GPU use and peak RAM of the step (logs/{it}_reconstruct.json)
+    with track_step(sys.argv, "reconstruct"):
+        main()

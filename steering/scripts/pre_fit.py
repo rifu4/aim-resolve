@@ -21,6 +21,22 @@ from aim_resolve import (
 jax.config.update("jax_enable_x64", True)
 
 
+def detection_cores(odir, it, sky):
+    """Union of the detection masks of iteration ``it`` (``files/{it}_det.npz``: objects and point sources, without the
+    margins of the model step) on the sky grid of the new model (refined by nearest neighbour at a zoom step)."""
+    import numpy as np
+
+    det = np.load(f"{odir}/files/{it}_det.npz", mmap_mode="r")
+    core = (np.any(np.asarray(det["cl_map"]) > 0, axis=0) | (np.asarray(det["ps_map"]) > 0)).astype("float64")
+    shape = tuple(sky.grid.shape[-2:])
+    if core.shape != shape:
+        f = shape[0] // core.shape[0]
+        if f * core.shape[0] != shape[0]:
+            raise ValueError(f"detection masks {core.shape} do not fit the sky grid {shape}")
+        core = np.repeat(np.repeat(core, f, axis=0), f, axis=1)
+    return core
+
+
 def main():
     """Run the additive transition from old to new sky model and update component offsets."""
     print(jax.devices())
@@ -70,6 +86,18 @@ def main():
             # copy kept components with unchanged overlap groups (section reuse.{it} of the model step)
             reuse=cfg.sections.get(f"reuse.{it}") if reuse_dct.get("enabled", False) else None,
             reuse_log=f"{odir}/reuse/{it}_prefit.json",
+            # points and tiles first, subtracted from the objects' targets (no double fit of nested sources)
+            nested_first=base_dct.get("base_prefit", {}).get("nested_first", False),
+            # embedded point sources (base_agent.embedded): fitted above their local level, subtracted from the objects
+            embedded=bool(base_dct.get("base_agent", {}).get("embedded", False)),
+            # background refit on old - components outside the detections (base_prefit.refit_background)
+            refit_background=detection_cores(odir, it, sky_mdl) if base_dct.get("base_prefit", {}).get("refit_background") else None,
+            # points and tiles of sources found only in the residual: not fitted, prior median and model-step offset
+            skip_copies=cfg.sections.get(f"residual_only.{it}"),
+            # start every object and tile fit at the flux of its target (the offset is the mean of the log)
+            level=base_dct.get("base_prefit", {}).get("start_level", True),
+            # copied / zoom-fitted components: zero-mode shift into the offset (prior centred on the current flux)
+            reanchor=base_dct.get("base_prefit", {}).get("reanchor", True),
         )
         os.makedirs(os.path.dirname(tra_pkl), exist_ok=True)
         pickle.dump((samples, offsets), open(tra_pkl, "wb"))
@@ -104,4 +132,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    from aim_resolve.monitor import track_step
+
+    # wall-clock time, peak GPU memory, GPU use and peak RAM of the step (logs/{it}_pre_fit.json)
+    with track_step(sys.argv, "pre_fit"):
+        main()
