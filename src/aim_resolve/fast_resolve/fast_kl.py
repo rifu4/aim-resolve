@@ -6,8 +6,8 @@ import os
 import pickle
 import time
 from collections.abc import Callable
-from typing import Any
 from os import makedirs
+from typing import Any
 
 import jax  # type: ignore
 from jax import numpy as jnp
@@ -164,10 +164,10 @@ def check_minor(state, name="", odir=None, kl_nm="OPTIMIZE_KL"):
 
     msgs = []
     ms = state.minimization_state
-    if ms is not None and getattr(ms, "status", None) is not None and np.ndim(ms.status) == 0:
-        if int(ms.status) == -1:
-            msgs.append(f"KL minimisation aborted after {int(ms.nit)} step(s): energy would increase along the "
-                        f"Newton direction (no progress; check for extreme latents or a diverging sample)")
+    if (ms is not None and getattr(ms, "status", None) is not None and np.ndim(ms.status) == 0
+            and int(ms.status) == -1):
+        msgs.append(f"KL minimisation aborted after {int(ms.nit)} step(s): energy would increase along the "
+                    f"Newton direction (no progress; check for extreme latents or a diverging sample)")
     ss = state.sample_state
     if ss is not None and hasattr(ss, "status") and np.ndim(ss.status) >= 1:
         st, nit = np.atleast_1d(np.asarray(ss.status)), np.atleast_1d(np.asarray(ss.nit))

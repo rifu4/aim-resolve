@@ -1123,7 +1123,7 @@ def band_limited_zoom(g, z, rolloff=0.0):
         return np.where(r <= 1 - rolloff, 1.0, 0.5 * (1 + np.cos(np.pi * np.clip((r - 1 + rolloff) / rolloff, 0, 1))))
 
     G = G * window(K0, n0) * window(K1, n1)
-    nyq0, nyq1 = (K0 == -n0 / 2) & (n0 % 2 == 0), (K1 == -n1 / 2) & (n1 % 2 == 0)
+    nyq0, nyq1 = (K0 == -n0 / 2) & (n0 % 2 == 0), (K1 == -n1 / 2) & (n1 % 2 == 0)  # noqa: SIM300 (K0, K1: wave-number arrays)
     G = G * np.where(nyq0, 0.5, 1.0) * np.where(nyq1, 0.5, 1.0)
     out = np.zeros(g.shape[:-2] + (z * n0, z * n1), dtype=complex)
     for s0 in (1, -1):

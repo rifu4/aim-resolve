@@ -7,7 +7,11 @@ import numpy as np
 import pytest
 from nifty.re import OptimizeVI
 
-from aim_resolve.fast_resolve.fast_kl import build_likelihood, rebind_optimize_vi, reuse_structure
+from aim_resolve.fast_resolve.fast_kl import (
+    build_likelihood,
+    rebind_optimize_vi,
+    reuse_structure,
+)
 
 jax.config.update("jax_enable_x64", True)
 SHP = (6, 6)

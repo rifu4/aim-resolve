@@ -369,7 +369,12 @@ class TestSpectralZoom:
         np.testing.assert_allclose(up, exact, atol=1e-10)
 
     def test_old_field_is_reproduced_without_blocks(self):
-        from aim_resolve.transition import _field_part, band_limited_zoom, spectral_zoom, spectral_zoom_applies
+        from aim_resolve.transition import (
+            _field_part,
+            band_limited_zoom,
+            spectral_zoom,
+            spectral_zoom_applies,
+        )
 
         old, new = _sky(1, OLD_SF, "4"), _sky(2, OLD_SF, "5")
         x_old = {k: np.asarray(v) for k, v in dict(old.init(jax.random.PRNGKey(11))).items()}
